@@ -1,0 +1,78 @@
+# Build results
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Bb]in/
+[Oo]bj/
+[Oo]ut/
+[Ll]og/
+[Ll]ogs/
+
+# Visual Studio cache/options
+.vs/
+*.user
+*.userosscache
+*.suo
+*.userprefs
+*.pidb
+*.booproj
+*.sln.docstates
+
+# Rider
+.idea/
+*.sln.iml
+
+# VS Code
+.vscode/
+
+# Build results (MSBuild)
+*.binlog
+*.log
+msbuild.log
+artifacts/
+
+# NuGet
+*.nupkg
+*.snupkg
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+*.nuget.props
+*.nuget.targets
+project.lock.json
+nuget.exe
+
+# Publishing / single-file output
+publish/
+*.appx
+*.appxbundle
+*.appxupload
+
+# Test results
+[Tt]est[Rr]esult*/
+[Dd]ebugPS/
+TestResults/
+*.coverage
+*.coveragexml
+*.trx
+
+# Windows image file caches / crash dumps
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.cab
+*.msi
+*.msix
+*.msm
+*.msp
+*.ldf
+*.mdf
+
+# Runtime generated files
+settings.json
+*.tmp
+
+# User-specific files & OS junk
+.DS_Store
+*~

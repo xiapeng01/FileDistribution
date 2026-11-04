@@ -1,0 +1,451 @@
+using System.IO;
+using FileDistribution.Common;
+using FileDistribution.Core.Deployment;
+using FileDistribution.Core.Discovery;
+using FileDistribution.Services;
+
+namespace FileDistribution.ViewModels;
+
+public sealed class SettingsViewModel : ObservableObject
+{
+    private readonly AppSettings _settings;
+    private readonly SettingsService _settingsService;
+    private readonly IDialogService _dialogs;
+    private readonly LogService _log;
+    private AppSettings _draft;
+
+    public SettingsViewModel(AppSettings settings, SettingsService settingsService, IDialogService dialogs,
+        LogService log)
+    {
+        _settings = settings;
+        _settingsService = settingsService;
+        _dialogs = dialogs;
+        _log = log;
+        _draft = settings.Clone();
+
+        SaveCommand = new RelayCommand(() => Save());
+        CancelCommand = new RelayCommand(() => CloseRequested?.Invoke());
+        BrowseSourceCommand = new RelayCommand(BrowseSource);
+        BrowseTargetCommand = new RelayCommand(BrowseTarget);
+    }
+
+    public event Action? Applied;
+
+    public event Action? CloseRequested;
+
+    public RelayCommand SaveCommand { get; }
+
+    public RelayCommand CancelCommand { get; }
+
+    public RelayCommand BrowseSourceCommand { get; }
+
+    public RelayCommand BrowseTargetCommand { get; }
+
+    public bool IsMasterRole
+    {
+        get => _draft.Role == RunRole.Master;
+        set
+        {
+            if (value)
+            {
+                _draft.Role = RunRole.Master;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IsSlaveRole));
+                OnPropertyChanged(nameof(ShowMasterSettings));
+                OnPropertyChanged(nameof(ShowSlaveSettings));
+            }
+        }
+    }
+
+    public bool IsSlaveRole
+    {
+        get => _draft.Role == RunRole.Slave;
+        set
+        {
+            if (value)
+            {
+                _draft.Role = RunRole.Slave;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IsMasterRole));
+                OnPropertyChanged(nameof(ShowMasterSettings));
+                OnPropertyChanged(nameof(ShowSlaveSettings));
+            }
+        }
+    }
+
+    /// <summary>主站关心的参数：TCP 端口、源目录、默认从站目录。</summary>
+    public bool ShowMasterSettings => _draft.Role == RunRole.Master;
+
+    /// <summary>从站关心的参数：扫描间隔、目标目录、附加扫描地址。</summary>
+    public bool ShowSlaveSettings => _draft.Role == RunRole.Slave;
+
+    public string ClientName
+    {
+        get => _draft.ClientName;
+        set
+        {
+            if (_draft.ClientName != value)
+            {
+                _draft.ClientName = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public string TcpPortText
+    {
+        get => _draft.TcpPort.ToString();
+        set
+        {
+            if (int.TryParse(value, out var port))
+            {
+                _draft.TcpPort = port;
+            }
+
+            OnPropertyChanged();
+        }
+    }
+
+    public string DiscoveryPortText
+    {
+        get => _draft.DiscoveryPort.ToString();
+        set
+        {
+            if (int.TryParse(value, out var port))
+            {
+                _draft.DiscoveryPort = port;
+            }
+
+            OnPropertyChanged();
+        }
+    }
+
+    public string ScanIntervalText
+    {
+        get => _draft.ScanIntervalSeconds.ToString();
+        set
+        {
+            if (int.TryParse(value, out var seconds))
+            {
+                _draft.ScanIntervalSeconds = seconds;
+            }
+
+            OnPropertyChanged();
+        }
+    }
+
+    public string SourceDirectory
+    {
+        get => _draft.SourceDirectory;
+        set
+        {
+            if (_draft.SourceDirectory != value)
+            {
+                _draft.SourceDirectory = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public string TargetDirectory
+    {
+        get => _draft.TargetDirectory;
+        set
+        {
+            if (_draft.TargetDirectory != value)
+            {
+                _draft.TargetDirectory = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>主站：下发给从站的默认接收目录（不校验是否存在）。</summary>
+    public string DefaultSlaveTargetDirectory
+    {
+        get => _draft.DefaultSlaveTargetDirectory;
+        set
+        {
+            if (_draft.DefaultSlaveTargetDirectory != value)
+            {
+                _draft.DefaultSlaveTargetDirectory = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>从站：附加扫描的主站地址，每行一个 IP 或 IP:端口。</summary>
+    public string ExtraMasterEndpoints
+    {
+        get => _draft.ExtraMasterEndpoints;
+        set
+        {
+            if (_draft.ExtraMasterEndpoints != value)
+            {
+                _draft.ExtraMasterEndpoints = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>主站：分发前在从站上用 cmd 执行的批处理内容。</summary>
+    public string PreDeployScript
+    {
+        get => _draft.PreDeployScript;
+        set
+        {
+            if (_draft.PreDeployScript != value)
+            {
+                _draft.PreDeployScript = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>主站：分发前要结束的进程名称关键字。</summary>
+    public string KillProcessPattern
+    {
+        get => _draft.KillProcessPattern;
+        set
+        {
+            if (_draft.KillProcessPattern != value)
+            {
+                _draft.KillProcessPattern = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>主站：分发完成后在从站上启动的可执行文件。</summary>
+    public string PostDeployExecutable
+    {
+        get => _draft.PostDeployExecutable;
+        set
+        {
+            if (_draft.PostDeployExecutable != value)
+            {
+                _draft.PostDeployExecutable = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>主站：分发成功后在从站上用 cmd 执行的批处理内容。</summary>
+    public string PostDeployScript
+    {
+        get => _draft.PostDeployScript;
+        set
+        {
+            if (_draft.PostDeployScript != value)
+            {
+                _draft.PostDeployScript = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public string SettingsFilePath => _settingsService.FilePath;
+
+    /// <summary>从站：以管理员权限启动。开启时若当前未提权，询问用户是否立即保存全部参数并以管理员权限重启。</summary>
+    public bool RunAsAdmin
+    {
+        get => _draft.RunAsAdmin;
+        set
+        {
+            if (_draft.RunAsAdmin == value)
+            {
+                return;
+            }
+
+            _draft.RunAsAdmin = value;
+            OnPropertyChanged();
+
+            if (value && !ElevationHelper.IsElevated)
+            {
+                AskRestartAsAdmin();
+            }
+        }
+    }
+
+    /// <summary>开启“以管理员权限启动”时询问是否立即提权重启。</summary>
+    private void AskRestartAsAdmin()
+    {
+        var agreed = _dialogs.Confirm("以管理员权限重启",
+            "已开启“以管理员权限启动”。\n\n" +
+            "是否立即保存所有参数并以管理员权限重启应用？\n" +
+            "（选择“否”则本次仅保留该选项，下次启动从站时自动生效）");
+
+        if (!agreed)
+        {
+            return;
+        }
+
+        if (!Save())
+        {
+            return;
+        }
+
+        if (!ElevationHelper.RelaunchAsAdmin())
+        {
+            _dialogs.ShowError("重启失败", "未能以管理员权限启动新实例，将继续以当前权限运行；下次启动从站时会再次尝试提权。");
+        }
+    }
+
+    public void Reset()
+    {
+        _draft = _settings.Clone();
+        OnPropertyChanged(nameof(IsMasterRole));
+        OnPropertyChanged(nameof(IsSlaveRole));
+        OnPropertyChanged(nameof(ShowMasterSettings));
+        OnPropertyChanged(nameof(ShowSlaveSettings));
+        OnPropertyChanged(nameof(ClientName));
+        OnPropertyChanged(nameof(TcpPortText));
+        OnPropertyChanged(nameof(DiscoveryPortText));
+        OnPropertyChanged(nameof(ScanIntervalText));
+        OnPropertyChanged(nameof(SourceDirectory));
+        OnPropertyChanged(nameof(TargetDirectory));
+        OnPropertyChanged(nameof(DefaultSlaveTargetDirectory));
+        OnPropertyChanged(nameof(ExtraMasterEndpoints));
+        OnPropertyChanged(nameof(PreDeployScript));
+        OnPropertyChanged(nameof(PostDeployScript));
+        OnPropertyChanged(nameof(PostDeployExecutable));
+        OnPropertyChanged(nameof(KillProcessPattern));
+        OnPropertyChanged(nameof(RunAsAdmin));
+    }
+
+    private void BrowseSource()
+    {
+        var folder = _dialogs.PickFolder(SourceDirectory);
+        if (folder is not null)
+        {
+            SourceDirectory = folder;
+        }
+    }
+
+    private void BrowseTarget()
+    {
+        var folder = _dialogs.PickFolder(TargetDirectory);
+        if (folder is not null)
+        {
+            TargetDirectory = folder;
+        }
+    }
+
+    private bool Save()
+    {
+        _draft.SourceDirectory = PathHelper.NormalizeDirectory(_draft.SourceDirectory);
+        _draft.TargetDirectory = PathHelper.NormalizeDirectory(_draft.TargetDirectory);
+        _draft.DefaultSlaveTargetDirectory = PathHelper.NormalizeDirectory(_draft.DefaultSlaveTargetDirectory);
+        OnPropertyChanged(nameof(SourceDirectory));
+        OnPropertyChanged(nameof(TargetDirectory));
+        OnPropertyChanged(nameof(DefaultSlaveTargetDirectory));
+
+        if (string.IsNullOrWhiteSpace(ClientName))
+        {
+            _dialogs.ShowError("设置无效", "站点名称不能为空。");
+            return false;
+        }
+
+        if (!int.TryParse(DiscoveryPortText, out var discoveryPort) || discoveryPort is < 1024 or > 65535)
+        {
+            _dialogs.ShowError("设置无效", "发现端口必须是 1024 - 65535 之间的整数。");
+            return false;
+        }
+
+        if (_draft.Role == RunRole.Master)
+        {
+            if (!ValidateMaster(discoveryPort))
+            {
+                return false;
+            }
+        }
+        else if (!ValidateSlave(discoveryPort))
+        {
+            return false;
+        }
+
+        _draft.DiscoveryPort = discoveryPort;
+        _settings.CopyFrom(_draft);
+
+        if (!_settingsService.Save(_settings))
+        {
+            _dialogs.ShowError("保存失败", "无法写入配置文件，请检查应用目录的写入权限。");
+            return false;
+        }
+
+        _log.Success("设置已保存，正在应用…");
+        Applied?.Invoke();
+        return true;
+    }
+
+    /// <summary>主站只校验自己关心的参数：TCP 端口、源目录存在性、默认从站目录格式。</summary>
+    private bool ValidateMaster(int discoveryPort)
+    {
+        if (!int.TryParse(TcpPortText, out var tcpPort) || tcpPort is < 1024 or > 65535)
+        {
+            _dialogs.ShowError("设置无效", "TCP 监听端口必须是 1024 - 65535 之间的整数。");
+            return false;
+        }
+
+        if (discoveryPort == tcpPort)
+        {
+            _dialogs.ShowError("设置无效", "TCP 监听端口与发现端口不能相同。");
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(SourceDirectory) && !Directory.Exists(SourceDirectory))
+        {
+            _dialogs.ShowError("设置无效", "分发源目录不存在。");
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(DefaultSlaveTargetDirectory))
+        {
+            var error = DirectoryInstaller.ValidateTargetDirectory(DefaultSlaveTargetDirectory);
+            if (error is not null)
+            {
+                _dialogs.ShowError("设置无效", $"默认从站接收目录无效：{error}");
+                return false;
+            }
+        }
+
+        _draft.TcpPort = tcpPort;
+        return true;
+    }
+
+    /// <summary>从站只校验自己关心的参数：扫描间隔、目标目录格式、附加扫描地址格式。</summary>
+    private bool ValidateSlave(int discoveryPort)
+    {
+        _ = discoveryPort;
+
+        if (!int.TryParse(ScanIntervalText, out var interval) || interval is < 2 or > 600)
+        {
+            _dialogs.ShowError("设置无效", "扫描间隔必须是 2 - 600 秒之间的整数。");
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(TargetDirectory))
+        {
+            var error = DirectoryInstaller.ValidateTargetDirectory(TargetDirectory);
+            if (error is not null)
+            {
+                _dialogs.ShowError("设置无效", error);
+                return false;
+            }
+        }
+
+        var endpoints = NetworkHelper.ParseEndpoints(ExtraMasterEndpoints, discoveryPort, out var invalidCount);
+        if (invalidCount > 0)
+        {
+            _dialogs.ShowError("设置无效",
+                $"有 {invalidCount} 个附加扫描地址格式不正确，请使用“IP”或“IP:端口”，例如 192.168.1.10:5178。");
+            return false;
+        }
+
+        _draft.ExtraMasterEndpoints = string.Join(Environment.NewLine,
+            endpoints.Select(e => $"{e.Address}:{e.Port}"));
+        OnPropertyChanged(nameof(ExtraMasterEndpoints));
+        _draft.ScanIntervalSeconds = interval;
+        return true;
+    }
+}

@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>FileDistribution</RootNamespace>
+    <AssemblyName>FileDistribution</AssemblyName>
+    <LangVersion>latest</LangVersion>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+
+    <!-- 每次编译自动生成版本号：主.次.天数.秒数
+         天数：距 2000-01-01 的天数；秒数：当天已过秒数 ÷ 2（版本号单字段上限 65535） -->
+    <MajorVersion>1</MajorVersion>
+    <MinorVersion>0</MinorVersion>
+    <BuildDay>$([System.DateTime]::Now.Subtract($([System.DateTime]::Parse("2000-01-01"))).TotalDays.ToString("0"))</BuildDay>
+    <BuildSecond>$([System.Math]::Floor($([MSBuild]::Divide($([System.DateTime]::Now.TimeOfDay.TotalSeconds.ToString("0")), 2))))</BuildSecond>
+    <Version>$(MajorVersion).$(MinorVersion).$(BuildDay).$(BuildSecond)</Version>
+    <FileVersion>$(Version)</FileVersion>
+    <InformationalVersion>$(Version)</InformationalVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\app-icon-256.png" />
+  </ItemGroup>
+
+</Project>

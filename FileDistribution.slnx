@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FileDistribution.SlaveConsole/FileDistribution.SlaveConsole.csproj" />
+    <Project Path="src/FileDistribution/FileDistribution.csproj" />
+  </Folder>
+</Solution>

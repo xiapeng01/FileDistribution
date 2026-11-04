@@ -1,0 +1,74 @@
+<Window x:Class="FileDistribution.Views.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:FileDistribution.Controls"
+        xmlns:viewmodels="clr-namespace:FileDistribution.ViewModels"
+        xmlns:views="clr-namespace:FileDistribution.Views"
+        Title="目录分发工具"
+        Width="1200"
+        Height="860"
+        MinWidth="1000"
+        MinHeight="700"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource AppBackground}"
+        FontFamily="Segoe UI, Microsoft YaHei UI"
+        TextOptions.TextFormattingMode="Ideal">
+
+    <Window.Resources>
+        <DataTemplate DataType="{x:Type viewmodels:MasterViewModel}">
+            <views:MasterView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type viewmodels:SlaveViewModel}">
+            <views:SlaveView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type viewmodels:SettingsViewModel}">
+            <views:SettingsView />
+        </DataTemplate>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Background="{StaticResource HeaderBackground}" Padding="24,14">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="26" Height="26" CornerRadius="7" VerticalAlignment="Center">
+                        <Border.Background>
+                            <ImageBrush ImageSource="pack://application:,,,/Assets/app-icon-256.png"
+                                        Stretch="UniformToFill" />
+                        </Border.Background>
+                    </Border>
+                    <TextBlock Text="目录分发" Foreground="White" FontSize="18" FontWeight="SemiBold"
+                               Margin="10,0,0,0" VerticalAlignment="Center" />
+                    <TextBlock Text="|" Foreground="#475569" FontSize="15" Margin="12,0" VerticalAlignment="Center" />
+                    <TextBlock Text="Mica Apps" Foreground="#CBD5E1" FontSize="13" FontWeight="SemiBold"
+                               VerticalAlignment="Center" ToolTip="组织信息" />
+                    <TextBlock x:Name="VersionText" Foreground="#94A3B8" FontSize="11.5" Margin="10,0,0,0"
+                               VerticalAlignment="Center" ToolTip="构建版本（每次编译自动生成：主.次.天数.秒数）" />
+                    <Border Background="{Binding RoleBadgeBrush}" CornerRadius="4" Padding="8,3" Margin="12,0,0,0"
+                            VerticalAlignment="Center">
+                        <TextBlock Text="{Binding RoleText}" Foreground="White" FontSize="11.5" />
+                    </Border>
+                    <TextBlock Text="{Binding ClientName}" Foreground="#94A3B8" FontSize="12.5" Margin="14,0,0,0"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right"
+                            VerticalAlignment="Center">
+                    <TextBlock Text="{Binding LocalIpText, StringFormat=本机 IP  {0}}" Foreground="#94A3B8"
+                               FontSize="12" VerticalAlignment="Center" Margin="0,0,14,0" />
+                    <Button Content="{Binding SettingsButtonText}" Style="{StaticResource HeaderButton}"
+                            Command="{Binding OpenSettingsCommand}" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <ContentControl Grid.Row="1" Content="{Binding CurrentPage}" Margin="24,20,24,16" />
+
+        <controls:LogPanel Grid.Row="2" DataContext="{Binding Log}" />
+    </Grid>
+</Window>

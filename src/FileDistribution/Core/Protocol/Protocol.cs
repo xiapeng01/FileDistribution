@@ -1,0 +1,222 @@
+using System.Buffers.Binary;
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace FileDistribution.Core.Protocol;
+
+/// <summary>应用层消息类型。</summary>
+public static class MessageTypes
+{
+    // 从站 -> 主站
+    public const string Hello = "hello";
+    public const string Status = "status";
+    public const string Result = "result";
+    public const string Pong = "pong";
+    public const string Notice = "notice";
+    public const string TargetAck = "targetAck";
+
+    // 主站 -> 从站
+    public const string HelloAck = "helloAck";
+    public const string DeployBegin = "deployBegin";
+    public const string DeployChunk = "deployChunk";
+    public const string DeployEnd = "deployEnd";
+    public const string Ping = "ping";
+    public const string Kick = "kick";
+    public const string SetTarget = "setTarget";
+    public const string RunScript = "runScript";
+    public const string ScriptResult = "scriptResult";
+    public const string ScriptDecision = "scriptDecision";
+    public const string RunProcess = "runProcess";
+    public const string KillProcess = "killProcess";
+
+    /// <summary>分发前清空从站目标目录内容。</summary>
+    public const string ClearTarget = "clearTarget";
+}
+
+/// <summary>所有消息共用的信封结构，二进制负载由帧协议单独携带。</summary>
+public sealed class Envelope
+{
+    public string Type { get; set; } = string.Empty;
+
+    public string? ClientId { get; set; }
+
+    public string? ClientName { get; set; }
+
+    public string? MachineName { get; set; }
+
+    public string? AppVersion { get; set; }
+
+    /// <summary>客户端类型：gui（图形界面，默认）/ console（控制台）。</summary>
+    public string? ClientType { get; set; }
+
+    public string? MasterId { get; set; }
+
+    public string? MasterName { get; set; }
+
+    public int Port { get; set; }
+
+    public bool Accepted { get; set; }
+
+    public string? Reason { get; set; }
+
+    public string? JobId { get; set; }
+
+    public string? FileName { get; set; }
+
+    public long TotalBytes { get; set; }
+
+    public string? Sha256 { get; set; }
+
+    /// <summary>deployBegin 专用：true 表示这是主站升级包，从站接收后应自升级重启而非替换目标目录。</summary>
+    public bool Upgrade { get; set; }
+
+    /// <summary>从站接收目录（主站下发 setTarget、从站回报 notice/targetAck 时使用）。</summary>
+    public string? TargetPath { get; set; }
+
+    /// <summary>脚本内容（主站下发 runScript 时使用）。</summary>
+    public string? ScriptContent { get; set; }
+
+    /// <summary>脚本失败的处理决定：retry / continue / abort（主站下发 scriptDecision 时使用）。</summary>
+    public string? Decision { get; set; }
+
+    /// <summary>要启动的可执行文件路径（主站下发 runProcess 时使用）。</summary>
+    public string? ExecutablePath { get; set; }
+
+    /// <summary>要结束的进程名称关键字（主站下发 killProcess 时使用）。</summary>
+    public string? ProcessPattern { get; set; }
+
+    /// <summary>transferring / verifying / extracting</summary>
+    public string? Stage { get; set; }
+
+    public double Percent { get; set; }
+
+    public bool Success { get; set; }
+
+    public string? Message { get; set; }
+
+    public long Timestamp { get; set; }
+}
+
+public static class ProtocolJson
+{
+    public static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+}
+
+/// <summary>
+/// 帧格式：[4 字节头长度][4 字节负载长度][UTF-8 JSON 头][二进制负载]。
+/// 所有整数为小端序。写入通过信号量串行化，读取只在单一接收循环中进行。
+/// </summary>
+public sealed class FrameChannel : IAsyncDisposable
+{
+    private const int MaxHeaderBytes = 1024 * 1024;
+    private const int MaxPayloadBytes = 64 * 1024 * 1024;
+
+    private readonly Stream _stream;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private bool _disposed;
+
+    public FrameChannel(Stream stream)
+    {
+        _stream = stream;
+    }
+
+    public async Task SendAsync(Envelope message, ReadOnlyMemory<byte> payload = default, CancellationToken cancellationToken = default)
+    {
+        var header = JsonSerializer.SerializeToUtf8Bytes(message, ProtocolJson.Options);
+
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Span<byte> prefix = stackalloc byte[8];
+            BinaryPrimitives.WriteInt32LittleEndian(prefix, header.Length);
+            BinaryPrimitives.WriteInt32LittleEndian(prefix[4..], payload.Length);
+
+            await _stream.WriteAsync(prefix.ToArray(), cancellationToken).ConfigureAwait(false);
+            await _stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
+            if (!payload.IsEmpty)
+            {
+                await _stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            }
+
+            await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>读取一帧；连接正常关闭时返回 null。</summary>
+    public async Task<Frame?> ReceiveAsync(CancellationToken cancellationToken = default)
+    {
+        var prefix = new byte[8];
+        var read = await _stream.ReadAtLeastAsync(prefix, prefix.Length, throwOnEndOfStream: false, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (read == 0)
+        {
+            return null;
+        }
+
+        if (read < prefix.Length)
+        {
+            throw new IOException("连接在读取帧头时中断。");
+        }
+
+        var headerLength = BinaryPrimitives.ReadInt32LittleEndian(prefix);
+        var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(prefix.AsSpan(4));
+
+        if (headerLength <= 0 || headerLength > MaxHeaderBytes)
+        {
+            throw new InvalidDataException($"非法的消息头长度：{headerLength}");
+        }
+
+        if (payloadLength < 0 || payloadLength > MaxPayloadBytes)
+        {
+            throw new InvalidDataException($"非法的消息负载长度：{payloadLength}");
+        }
+
+        var header = new byte[headerLength];
+        await _stream.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
+
+        var payload = Array.Empty<byte>();
+        if (payloadLength > 0)
+        {
+            payload = new byte[payloadLength];
+            await _stream.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
+        }
+
+        var envelope = JsonSerializer.Deserialize<Envelope>(header, ProtocolJson.Options)
+                       ?? throw new InvalidDataException("消息头解析失败。");
+
+        return new Frame(envelope, payload);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        try
+        {
+            await _stream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // 忽略关闭异常。
+        }
+
+        _writeLock.Dispose();
+    }
+}
+
+public readonly record struct Frame(Envelope Message, byte[] Payload);

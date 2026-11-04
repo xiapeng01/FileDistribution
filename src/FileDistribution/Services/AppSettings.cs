@@ -1,0 +1,347 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using FileDistribution.Common;
+
+namespace FileDistribution.Services;
+
+public enum RunRole
+{
+    Master,
+    Slave
+}
+
+/// <summary>持久化到 %AppData%\FileDistribution\settings.json 的配置。</summary>
+public sealed class AppSettings : ObservableObject
+{
+    private RunRole _role = RunRole.Slave;
+    private int _tcpPort = 5177;
+    private int _discoveryPort = 5178;
+    private string _sourceDirectory = string.Empty;
+    private string _targetDirectory = string.Empty;
+    private int _scanIntervalSeconds = 8;
+    private string _clientName = Environment.MachineName;
+    private string _rememberedMasterId = string.Empty;
+    private string _rememberedMasterHost = string.Empty;
+    private int _rememberedMasterPort;
+    private string _defaultSlaveTargetDirectory = string.Empty;
+    private string _extraMasterEndpoints = string.Empty;
+    private string _preDeployScript = string.Empty;
+    private string _postDeployScript = string.Empty;
+    private string _postDeployExecutable = string.Empty;
+    private string _killProcessPattern = string.Empty;
+    private bool _runAsAdmin;
+    private bool _clearTargetBeforeDeploy;
+    private List<CommandScriptSetting> _commandScripts = new();
+
+    public RunRole Role
+    {
+        get => _role;
+        set => SetProperty(ref _role, value);
+    }
+
+    public int TcpPort
+    {
+        get => _tcpPort;
+        set => SetProperty(ref _tcpPort, value);
+    }
+
+    public int DiscoveryPort
+    {
+        get => _discoveryPort;
+        set => SetProperty(ref _discoveryPort, value);
+    }
+
+    /// <summary>主站：需要分发的目录。</summary>
+    public string SourceDirectory
+    {
+        get => _sourceDirectory;
+        set => SetProperty(ref _sourceDirectory, value);
+    }
+
+    /// <summary>从站：接收并替换的目标目录。</summary>
+    public string TargetDirectory
+    {
+        get => _targetDirectory;
+        set => SetProperty(ref _targetDirectory, value);
+    }
+
+    public int ScanIntervalSeconds
+    {
+        get => _scanIntervalSeconds;
+        set => SetProperty(ref _scanIntervalSeconds, value);
+    }
+
+    public string ClientName
+    {
+        get => _clientName;
+        set => SetProperty(ref _clientName, value);
+    }
+
+    public string RememberedMasterId
+    {
+        get => _rememberedMasterId;
+        set => SetProperty(ref _rememberedMasterId, value);
+    }
+
+    public string RememberedMasterHost
+    {
+        get => _rememberedMasterHost;
+        set => SetProperty(ref _rememberedMasterHost, value);
+    }
+
+    public int RememberedMasterPort
+    {
+        get => _rememberedMasterPort;
+        set => SetProperty(ref _rememberedMasterPort, value);
+    }
+
+    /// <summary>主站：下发给从站的默认接收目录（只做格式校验，不校验是否存在）。</summary>
+    public string DefaultSlaveTargetDirectory
+    {
+        get => _defaultSlaveTargetDirectory;
+        set => SetProperty(ref _defaultSlaveTargetDirectory, value);
+    }
+
+    /// <summary>从站：附加扫描的主站地址，每行一个 IP 或 IP:端口。</summary>
+    public string ExtraMasterEndpoints
+    {
+        get => _extraMasterEndpoints;
+        set => SetProperty(ref _extraMasterEndpoints, value);
+    }
+
+    /// <summary>主站：分发前在从站上用 cmd 执行的批处理内容，为空则跳过。</summary>
+    public string PreDeployScript
+    {
+        get => _preDeployScript;
+        set => SetProperty(ref _preDeployScript, value);
+    }
+
+    /// <summary>主站：分发成功后在从站上用 cmd 执行的批处理内容，为空则跳过。</summary>
+    public string PostDeployScript
+    {
+        get => _postDeployScript;
+        set => SetProperty(ref _postDeployScript, value);
+    }
+
+    /// <summary>主站：分发完成后在从站上启动的可执行文件；相对路径相对从站接收目录，为空则跳过。</summary>
+    public string PostDeployExecutable
+    {
+        get => _postDeployExecutable;
+        set => SetProperty(ref _postDeployExecutable, value);
+    }
+
+    /// <summary>主站：分发前要结束的进程名称关键字，从站结束所有名称包含该关键字的进程，为空则跳过。</summary>
+    public string KillProcessPattern
+    {
+        get => _killProcessPattern;
+        set => SetProperty(ref _killProcessPattern, value);
+    }
+
+    /// <summary>从站：开启后应用以从站方式启动时自动请求管理员权限（UAC）；未提权时以当前用户权限运行。</summary>
+    public bool RunAsAdmin
+    {
+        get => _runAsAdmin;
+        set => SetProperty(ref _runAsAdmin, value);
+    }
+
+    /// <summary>主站：CMD 脚本列表（逐条/批量下发），随配置持久化，下次启动自动载入。</summary>
+    public List<CommandScriptSetting> CommandScripts
+    {
+        get => _commandScripts;
+        set => SetProperty(ref _commandScripts, value);
+    }
+
+    /// <summary>主站：分发前清空从站目标目录内容（前置脚本结束后、发送压缩包前）。</summary>
+    public bool ClearTargetBeforeDeploy
+    {
+        get => _clearTargetBeforeDeploy;
+        set => SetProperty(ref _clearTargetBeforeDeploy, value);
+    }
+
+    [JsonIgnore]
+    public string RoleText => Role == RunRole.Master ? "主站" : "从站";
+
+    public AppSettings Clone() => new()
+    {
+        Role = Role,
+        TcpPort = TcpPort,
+        DiscoveryPort = DiscoveryPort,
+        SourceDirectory = SourceDirectory,
+        TargetDirectory = TargetDirectory,
+        ScanIntervalSeconds = ScanIntervalSeconds,
+        ClientName = ClientName,
+        RememberedMasterId = RememberedMasterId,
+        RememberedMasterHost = RememberedMasterHost,
+        RememberedMasterPort = RememberedMasterPort,
+        DefaultSlaveTargetDirectory = DefaultSlaveTargetDirectory,
+        ExtraMasterEndpoints = ExtraMasterEndpoints,
+        PreDeployScript = PreDeployScript,
+        PostDeployScript = PostDeployScript,
+        PostDeployExecutable = PostDeployExecutable,
+        KillProcessPattern = KillProcessPattern,
+        RunAsAdmin = RunAsAdmin,
+        ClearTargetBeforeDeploy = ClearTargetBeforeDeploy,
+        CommandScripts = CommandScripts.Select(s => s.Clone()).ToList()
+    };
+
+    public void CopyFrom(AppSettings other)
+    {
+        Role = other.Role;
+        TcpPort = other.TcpPort;
+        DiscoveryPort = other.DiscoveryPort;
+        SourceDirectory = other.SourceDirectory;
+        TargetDirectory = other.TargetDirectory;
+        ScanIntervalSeconds = other.ScanIntervalSeconds;
+        ClientName = other.ClientName;
+        RememberedMasterId = other.RememberedMasterId;
+        RememberedMasterHost = other.RememberedMasterHost;
+        RememberedMasterPort = other.RememberedMasterPort;
+        DefaultSlaveTargetDirectory = other.DefaultSlaveTargetDirectory;
+        ExtraMasterEndpoints = other.ExtraMasterEndpoints;
+        PreDeployScript = other.PreDeployScript;
+        PostDeployScript = other.PostDeployScript;
+        PostDeployExecutable = other.PostDeployExecutable;
+        KillProcessPattern = other.KillProcessPattern;
+        RunAsAdmin = other.RunAsAdmin;
+        ClearTargetBeforeDeploy = other.ClearTargetBeforeDeploy;
+        CommandScripts = other.CommandScripts.Select(s => s.Clone()).ToList();
+        OnPropertyChanged(nameof(RoleText));
+    }
+}
+
+/// <summary>主站脚本列表中的一条 CMD 脚本（配置持久化模型）。</summary>
+public sealed class CommandScriptSetting
+{
+    public string Text { get; set; } = string.Empty;
+
+    /// <summary>本条执行完成后等待的间隔（秒）。</summary>
+    public string IntervalText { get; set; } = "1";
+
+    public CommandScriptSetting Clone() => new()
+    {
+        Text = Text,
+        IntervalText = IntervalText
+    };
+}
+
+public sealed class SettingsService
+{
+    private const string FileName = "settings.json";
+
+    /// <summary>保存串行化锁：UI 线程与后台防抖线程可能并发调用 Save。</summary>
+    private static readonly object SaveGate = new();
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly LogService? _log;
+
+    public SettingsService(LogService? log = null)
+    {
+        _log = log;
+    }
+
+    /// <summary>配置保存在应用所在目录，与程序一起携带。</summary>
+    public string Directory { get; } = AppContext.BaseDirectory;
+
+    public string FilePath => Path.Combine(Directory, FileName);
+
+    /// <summary>应用目录不可写时的兜底位置。</summary>
+    public string FallbackFilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "FileDistribution", FileName);
+
+    public bool Exists => File.Exists(FilePath) || File.Exists(FallbackFilePath);
+
+    public AppSettings Load()
+    {
+        foreach (var path in new[] { FilePath, FallbackFilePath })
+        {
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+
+                var json = File.ReadAllText(path);
+                var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+                if (settings is not null)
+                {
+                    settings.SourceDirectory = PathHelper.NormalizeDirectory(settings.SourceDirectory);
+                    settings.TargetDirectory = PathHelper.NormalizeDirectory(settings.TargetDirectory);
+                    settings.DefaultSlaveTargetDirectory =
+                        PathHelper.NormalizeDirectory(settings.DefaultSlaveTargetDirectory);
+                    return settings;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Warn($"读取配置文件失败（{path}）：{ex.Message}");
+            }
+        }
+
+        _log?.Info("未找到参数文件，按默认配置启动（角色：从站）。");
+        return new AppSettings();
+    }
+
+    public bool Save(AppSettings settings)
+    {
+        var json = JsonSerializer.Serialize(settings, JsonOptions);
+
+        lock (SaveGate)
+        {
+            if (TryWriteAtomic(FilePath, json, out var error))
+            {
+                return true;
+            }
+
+            _log?.Warn($"应用目录无法写入配置（{error}），改存到 {FallbackFilePath}。");
+
+            if (TryWriteAtomic(FallbackFilePath, json, out error))
+            {
+                return true;
+            }
+
+            _log?.Error($"保存配置失败：{error}");
+            return false;
+        }
+    }
+
+    /// <summary>原子写入：先写临时文件再替换目标文件，进程中断不会留下截断的配置。</summary>
+    private bool TryWriteAtomic(string path, string json, out string error)
+    {
+        var tempPath = path + ".tmp";
+        try
+        {
+            var directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                System.IO.Directory.CreateDirectory(directory);
+            }
+
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, path, overwrite: true);
+            error = string.Empty;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = ex.Message;
+            try
+            {
+                File.Delete(tempPath);
+            }
+            catch
+            {
+                // 忽略临时文件清理失败。
+            }
+
+            return false;
+        }
+    }
+}

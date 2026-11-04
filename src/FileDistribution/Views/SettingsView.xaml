@@ -1,0 +1,249 @@
+<UserControl x:Class="FileDistribution.Views.SettingsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="0,0,6,0">
+
+            <!-- 运行角色 -->
+            <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="运行角色" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="同一个程序可以充当主站或从站。切换角色会重启服务，正在进行的任务会中断。"
+                               Style="{StaticResource Caption}" Margin="0,4,0,12" TextWrapping="Wrap" />
+
+                    <UniformGrid Columns="2">
+                        <RadioButton GroupName="Role" Style="{StaticResource OptionRadio}"
+                                     IsChecked="{Binding IsMasterRole}" Margin="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="主站" FontWeight="SemiBold" FontSize="13.5" />
+                                <TextBlock Text="打包指定目录并分发给所有已连接的从站，可查看进度、剔除从站、失败重试。"
+                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                            </StackPanel>
+                        </RadioButton>
+
+                        <RadioButton GroupName="Role" Style="{StaticResource OptionRadio}"
+                                     IsChecked="{Binding IsSlaveRole}" Margin="8,0,0,0">
+                            <StackPanel>
+                                <TextBlock Text="从站" FontWeight="SemiBold" FontSize="13.5" />
+                                <TextBlock Text="自动扫描局域网主站并连接，接收压缩包后强制替换本地目标目录。"
+                                           Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                            </StackPanel>
+                        </RadioButton>
+                    </UniformGrid>
+                </StackPanel>
+            </Border>
+
+            <!-- 站点与网络 -->
+            <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="站点与网络" Style="{StaticResource SectionTitle}" Margin="0,0,0,12" />
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="260" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="站点名称" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding ClientName, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Grid.Column="2" Text="显示在主站/从站列表中，默认使用计算机名。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="260" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="TCP 监听端口" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding TcpPortText, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Grid.Column="2" Text="主站使用该端口接收从站连接，默认 5177。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="260" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="发现端口 (UDP)" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding DiscoveryPortText, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Grid.Column="2" Text="从站通过 UDP 广播探测主站，默认 5178。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="260" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="扫描间隔（秒）" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding ScanIntervalText, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Grid.Column="2" Text="从站定时扫描主站的间隔，建议 5 - 15 秒。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0" />
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10"
+                                Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
+                        <CheckBox Content="以管理员权限启动" Style="{StaticResource ThemeCheckBox}" IsChecked="{Binding RunAsAdmin}"
+                                  VerticalAlignment="Center" FontSize="13" />
+                        <TextBlock Text="开启后，应用以从站方式启动时会自动请求管理员权限（UAC 确认）；以当前用户权限运行时不受影响。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <Grid Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="附加扫描地址" Foreground="#374151" VerticalAlignment="Top" Margin="0,6,0,0" />
+                        <StackPanel Grid.Column="1">
+                            <TextBox Style="{StaticResource InputBox}" Height="72" AcceptsReturn="True"
+                                     TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto"
+                                     VerticalContentAlignment="Top"
+                                     Text="{Binding ExtraMasterEndpoints, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="每行一个主站地址，格式为 IP 或 IP:发现端口（如 192.168.1.10:5178）。默认会在本机所有可用网卡的广播地址上扫描。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 目录 -->
+            <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="目录设置" Style="{StaticResource SectionTitle}" Margin="0,0,0,12" />
+
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="分发源目录" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding SourceDirectory, UpdateSourceTrigger=PropertyChanged}" />
+                        <Button Grid.Column="2" Content="浏览…" Style="{StaticResource SecondaryButton}"
+                                Padding="14,6" FontSize="12" Margin="10,0,0,0"
+                                Command="{Binding BrowseSourceCommand}" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="默认从站目录" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding DefaultSlaveTargetDirectory, UpdateSourceTrigger=PropertyChanged}" />
+                    </Grid>
+
+                    <TextBlock Text="默认从站目录只做路径格式校验；当从站没有可用接收目录时，主站会自动把该目录下发到从站并创建。"
+                               Style="{StaticResource Caption}" Margin="0,0,0,14" TextWrapping="Wrap"
+                               Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}" />
+
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="分发前结束进程" Foreground="#374151" VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1">
+                            <TextBox Style="{StaticResource InputBox}"
+                                     Text="{Binding KillProcessPattern, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="执行前置脚本前，从站会结束名称包含该关键字的所有进程；为空则跳过。全部结束成功才继续，失败时可选择重新执行、继续或放弃。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="分发前脚本" Foreground="#374151" VerticalAlignment="Top" Margin="0,6,0,0" />
+                        <StackPanel Grid.Column="1">
+                            <TextBox Style="{StaticResource InputBox}" Height="84" AcceptsReturn="True"
+                                     TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto"
+                                     Text="{Binding PreDeployScript, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="分发开始前在从站上由 cmd 执行（工作目录为从站接收目录）；为空则跳过。失败时可选择重新执行、继续或放弃。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="分发后脚本" Foreground="#374151" VerticalAlignment="Top" Margin="0,6,0,0" />
+                        <StackPanel Grid.Column="1">
+                            <TextBox Style="{StaticResource InputBox}" Height="84" AcceptsReturn="True"
+                                     TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto"
+                                     Text="{Binding PostDeployScript, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="文件替换成功后在从站上由 cmd 执行；为空则跳过。失败时可选择重新执行、继续（视为完成）或放弃（标记失败）。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Margin="0,10,0,0"
+                          Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="分发后启动" Foreground="#374151" VerticalAlignment="Top" Margin="0,6,0,0" />
+                        <StackPanel Grid.Column="1">
+                            <TextBox Style="{StaticResource InputBox}"
+                                     Text="{Binding PostDeployExecutable, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="后置脚本执行结束后在从站上启动的可执行文件；相对路径从从站接收目录中查找，绝对路径按原样使用。一发即忘执行（不等待退出）；为空则跳过。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="接收目标目录" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding TargetDirectory, UpdateSourceTrigger=PropertyChanged}" />
+                        <Button Grid.Column="2" Content="浏览…" Style="{StaticResource SecondaryButton}"
+                                Padding="14,6" FontSize="12" Margin="10,0,0,0"
+                                Command="{Binding BrowseTargetCommand}" />
+                    </Grid>
+
+                    <TextBlock Text="提示：从站收到分发包后会强制替换“接收目标目录”的全部内容，请勿指向系统目录或程序安装目录；目录不存在时会提示更改，主站也可以远程下发。"
+                               Style="{StaticResource Caption}" Margin="0,12,0,0" TextWrapping="Wrap"
+                               Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}" />
+                </StackPanel>
+            </Border>
+
+            <DockPanel Margin="0,4,0,10">
+                <TextBlock DockPanel.Dock="Left" Text="{Binding SettingsFilePath, StringFormat=配置文件：{0}}"
+                           Style="{StaticResource Caption}" VerticalAlignment="Center" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Content="返回" Style="{StaticResource SecondaryButton}" Width="96"
+                            Command="{Binding CancelCommand}" Margin="0,0,10,0" />
+                    <Button Content="保存并应用" Style="{StaticResource PrimaryButton}" Width="130"
+                            Command="{Binding SaveCommand}" />
+                </StackPanel>
+            </DockPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

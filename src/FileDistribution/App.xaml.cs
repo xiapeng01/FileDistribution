@@ -1,0 +1,91 @@
+using System.Windows;
+using System.Windows.Threading;
+using FileDistribution.Common;
+using FileDistribution.Core.Deployment;
+using FileDistribution.Services;
+using FileDistribution.ViewModels;
+using FileDistribution.Views;
+
+namespace FileDistribution;
+
+public partial class App : Application
+{
+    private MainViewModel? _main;
+    private SettingsService? _settingsService;
+    private AppSettings? _settings;
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+
+        // 清理上次运行残留在 exe 目录 tmp 下的过期临时文件。
+        TempPaths.CleanStale();
+
+        var log = new LogService();
+        _settingsService = new SettingsService(log);
+        _settings = _settingsService.Load();
+        var dialogs = new DialogService();
+
+        // 从站且开启“以管理员权限启动”但当前未提权时，自动以管理员权限重启（UAC 确认）。
+        if (_settings.Role == RunRole.Slave && _settings.RunAsAdmin && !ElevationHelper.IsElevated)
+        {
+            if (ElevationHelper.TryStartElevated())
+            {
+                Shutdown(0);
+                return;
+            }
+
+            // 用户在 UAC 中取消或启动失败：以当前用户权限继续以从站运行。
+        }
+
+        _main = new MainViewModel(_settings, _settingsService, log, dialogs);
+
+        var window = new MainWindow { DataContext = _main };
+        MainWindow = window;
+        window.Show();
+
+        _ = _main.InitializeAsync();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        // 退出时把当前全部参数写回应用目录，下次启动直接载入。
+        try
+        {
+            if (_settings is not null && _settingsService is not null)
+            {
+                _settingsService.Save(_settings);
+            }
+        }
+        catch
+        {
+            // 退出阶段忽略异常。
+        }
+
+        try
+        {
+            _main?.ShutdownImmediate();
+        }
+        catch
+        {
+            // 退出阶段忽略异常。
+        }
+
+        base.OnExit(e);
+    }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        _main?.Log.Error($"未处理的异常：{e.Exception.Message}");
+
+        MessageBox.Show(
+            $"程序遇到未处理的异常：\n{e.Exception.Message}",
+            "目录分发工具",
+            MessageBoxButton.OK,
+            MessageBoxImage.Error);
+
+        e.Handled = true;
+    }
+}

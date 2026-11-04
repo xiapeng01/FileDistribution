@@ -1,0 +1,135 @@
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+
+namespace FileDistribution.Core.Discovery;
+
+public static class NetworkHelper
+{
+    /// <summary>枚举本机各网卡对应的 IPv4 广播地址，并附带全局广播与回环地址（便于本机联调）。</summary>
+    public static IReadOnlyList<IPAddress> GetBroadcastAddresses()
+    {
+        var result = new List<IPAddress>();
+
+        try
+        {
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+
+                if (adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                {
+                    continue;
+                }
+
+                foreach (var unicast in adapter.GetIPProperties().UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork)
+                    {
+                        continue;
+                    }
+
+                    if (IPAddress.IsLoopback(unicast.Address))
+                    {
+                        continue;
+                    }
+
+                    var address = unicast.Address.GetAddressBytes();
+                    var prefix = unicast.PrefixLength is > 0 and <= 32 ? unicast.PrefixLength : 24;
+                    var broadcast = new byte[4];
+                    for (var i = 0; i < 4; i++)
+                    {
+                        var bits = Math.Clamp(prefix - i * 8, 0, 8);
+                        var mask = bits == 0 ? 0 : (byte)(0xFF << (8 - bits));
+                        broadcast[i] = (byte)(address[i] | ~mask);
+                    }
+
+                    result.Add(new IPAddress(broadcast));
+                }
+            }
+        }
+        catch
+        {
+            // 网卡信息不可用时退回全局广播。
+        }
+
+        result.Add(IPAddress.Broadcast);
+        result.Add(IPAddress.Loopback);
+
+        return result
+            .GroupBy(a => a.ToString())
+            .Select(g => g.First())
+            .ToList();
+    }
+
+    /// <summary>
+    /// 解析用户添加的"扫描主站地址"，支持每行/分号/逗号分隔的 IP 或 IP:端口。
+    /// 未写端口的条目使用 <paramref name="defaultPort"/>。
+    /// </summary>
+    public static IReadOnlyList<IPEndPoint> ParseEndpoints(string? text, int defaultPort, out int invalidCount)
+    {
+        var result = new List<IPEndPoint>();
+        invalidCount = 0;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return result;
+        }
+
+        foreach (var raw in text.Split(new[] { '\r', '\n', ';', ',', ' ' },
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var item = raw;
+            var host = item;
+            var port = defaultPort;
+
+            var separator = item.LastIndexOf(':');
+            if (separator > 0 && int.TryParse(item[(separator + 1)..], out var parsedPort))
+            {
+                host = item[..separator];
+                port = parsedPort;
+            }
+
+            if (!IPAddress.TryParse(host.Trim('[', ']'), out var address) ||
+                address.AddressFamily != AddressFamily.InterNetwork ||
+                port is <= 0 or > 65535)
+            {
+                invalidCount++;
+                continue;
+            }
+
+            var endpoint = new IPEndPoint(address, port);
+            if (!result.Any(e => e.Equals(endpoint)))
+            {
+                result.Add(endpoint);
+            }
+        }
+
+        return result;
+    }
+
+    public static string GetLocalIpv4List()
+    {
+        try
+        {
+            var ips = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(a => a.OperationalStatus == OperationalStatus.Up &&
+                            a.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .SelectMany(a => a.GetIPProperties().UnicastAddresses)
+                .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+                .Select(a => a.Address.ToString())
+                .Where(ip => ip != "127.0.0.1")
+                .Distinct()
+                .ToList();
+
+            return ips.Count == 0 ? "127.0.0.1" : string.Join(", ", ips);
+        }
+        catch
+        {
+            return "未知";
+        }
+    }
+}

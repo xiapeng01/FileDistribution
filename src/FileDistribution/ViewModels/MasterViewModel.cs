@@ -1,0 +1,1103 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using FileDistribution.Common;
+using FileDistribution.Core;
+using FileDistribution.Core.Deployment;
+using FileDistribution.Core.Discovery;
+using FileDistribution.Core.Master;
+using FileDistribution.Services;
+
+namespace FileDistribution.ViewModels;
+
+public sealed class MasterViewModel : ObservableObject
+{
+    private readonly AppSettings _settings;
+    private readonly SettingsService _settingsService;
+    private readonly LogService _log;
+    private readonly IDialogService _dialogs;
+    private readonly HashSet<string> _pushedDefaultTargets = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _scriptsSaveCts;
+    private MasterServer? _server;
+    private DeployPackage? _lastPackage;
+    private bool _isRunning;
+    private bool _isPackaging;
+    private ScriptTargetOption? _selectedScriptTarget;
+    private bool _isSendingScripts;
+    private string _statusMessage = "主站尚未启动";
+    private string _packageInfo = "尚未生成分发包";
+
+    public MasterViewModel(AppSettings settings, SettingsService settingsService, LogService log, IDialogService dialogs)
+    {
+        _settings = settings;
+        _settingsService = settingsService;
+        _log = log;
+        _dialogs = dialogs;
+
+        // 主站目录下不存在 Console 目录时自动创建（用于存放控制台从站升级包），
+        // 随后扫描其中的控制台版本作为控制台从站的升级目标版本。
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "Console"));
+        }
+        catch
+        {
+            // 创建失败（权限等）不影响主站运行，仅控制台从站无法升级。
+        }
+
+        SlaveConnection.ConsoleTargetVersion = DetectConsolePackageVersion();
+
+        DistributeCommand = new AsyncRelayCommand(DistributeAsync);
+        DeployOneCommand = new AsyncRelayCommand(DeployOneAsync);
+        RetryCommand = new AsyncRelayCommand(RetryAsync);
+        KickCommand = new AsyncRelayCommand(KickAsync);
+        SetTargetCommand = new AsyncRelayCommand(SetTargetAsync);
+        UpgradeSlaveCommand = new AsyncRelayCommand(UpgradeSlaveAsync,
+            p => p is SlaveConnection { NeedsUpgrade: true });
+        BrowseSourceCommand = new RelayCommand(BrowseSource);
+        OpenSourceFolderCommand = new RelayCommand(OpenSourceFolder);
+        ClearFinishedCommand = new RelayCommand(ClearFinished);
+        AddScriptCommand = new RelayCommand(AddScript);
+        RemoveScriptCommand = new RelayCommand(RemoveScript);
+        SendScriptCommand = new AsyncRelayCommand(SendScriptAsync);
+        RunBatchCommand = new AsyncRelayCommand(RunBatchAsync);
+
+        Slaves.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(SlaveCountText));
+            OnPropertyChanged(nameof(HasSlaves));
+            OnPropertyChanged(nameof(ShowEmptyHint));
+            RefreshScriptTargets();
+        };
+
+        RefreshScriptTargets();
+        LoadScriptsFromSettings();
+
+        CommandScripts.CollectionChanged += (_, _) =>
+            OnPropertyChanged(nameof(ScriptCountText));
+    }
+
+    public ObservableCollection<SlaveConnection> Slaves { get; } = new();
+
+    public AsyncRelayCommand DistributeCommand { get; }
+
+    public AsyncRelayCommand DeployOneCommand { get; }
+
+    public AsyncRelayCommand RetryCommand { get; }
+
+    public AsyncRelayCommand KickCommand { get; }
+
+    public AsyncRelayCommand SetTargetCommand { get; }
+
+    public AsyncRelayCommand UpgradeSlaveCommand { get; }
+
+    public RelayCommand BrowseSourceCommand { get; }
+
+    public RelayCommand OpenSourceFolderCommand { get; }
+
+    public RelayCommand ClearFinishedCommand { get; }
+
+    public RelayCommand AddScriptCommand { get; }
+
+    public RelayCommand RemoveScriptCommand { get; }
+
+    public AsyncRelayCommand SendScriptCommand { get; }
+
+    public AsyncRelayCommand RunBatchCommand { get; }
+
+    public ObservableCollection<ScriptItem> CommandScripts { get; } = new();
+
+    public ObservableCollection<ScriptTargetOption> ScriptTargets { get; } = new();
+
+    public ScriptTargetOption? SelectedScriptTarget
+    {
+        get => _selectedScriptTarget;
+        set => SetProperty(ref _selectedScriptTarget, value);
+    }
+
+    public bool IsSendingScripts
+    {
+        get => _isSendingScripts;
+        private set => SetProperty(ref _isSendingScripts, value);
+    }
+
+    public string ScriptCountText => $"{CommandScripts.Count} 条脚本";
+
+    public string SourceDirectory => _settings.SourceDirectory;
+
+    public bool HasSourceDirectory => !string.IsNullOrWhiteSpace(_settings.SourceDirectory);
+
+    public bool IsRunning
+    {
+        get => _isRunning;
+        private set
+        {
+            if (SetProperty(ref _isRunning, value))
+            {
+                OnPropertyChanged(nameof(RunningText));
+                OnPropertyChanged(nameof(RunningBrush));
+                OnPropertyChanged(nameof(ShowEmptyHint));
+            }
+        }
+    }
+
+    public bool IsPackaging
+    {
+        get => _isPackaging;
+        private set => SetProperty(ref _isPackaging, value);
+    }
+
+    public string StatusMessage
+    {
+        get => _statusMessage;
+        private set => SetProperty(ref _statusMessage, value);
+    }
+
+    public string PackageInfo
+    {
+        get => _packageInfo;
+        private set => SetProperty(ref _packageInfo, value);
+    }
+
+    public int SlaveCount => Slaves.Count;
+
+    public string SlaveCountText => Slaves.Count == 0 ? "暂无从站连接" : $"{Slaves.Count} 个从站在线";
+
+    public bool HasSlaves => Slaves.Count > 0;
+
+    public bool ShowEmptyHint => Slaves.Count == 0;
+
+    public string RunningText => IsRunning ? "主站运行中" : "主站未运行";
+
+    public string RunningBrush => IsRunning ? "#16A34A" : "#9CA3AF";
+
+    public string ListenText =>
+        $"监听端口 {_settings.TcpPort} · 发现端口 {_settings.DiscoveryPort} · 本机 {NetworkHelper.GetLocalIpv4List()}";
+
+    public async Task StartAsync()
+    {
+        if (_server is not null)
+        {
+            return;
+        }
+
+        try
+        {
+            var server = new MasterServer(_log) { Name = _settings.ClientName };
+            server.SessionAdded += OnSessionAdded;
+            server.SessionRemoved += OnSessionRemoved;
+            server.SessionNotified += OnSessionNotified;
+            _pushedDefaultTargets.Clear();
+            await server.StartAsync(_settings.TcpPort, _settings.DiscoveryPort).ConfigureAwait(true);
+            _server = server;
+            IsRunning = true;
+            StatusMessage = $"主站已启动，等待从站连接（TCP {_settings.TcpPort}）";
+            OnPropertyChanged(nameof(ListenText));
+            _log.Success($"主站已启动：TCP {_settings.TcpPort}，UDP {_settings.DiscoveryPort}");
+
+            if (!string.IsNullOrEmpty(server.DiscoveryError))
+            {
+                _log.Warn($"UDP 发现服务启动失败：{server.DiscoveryError}");
+            }
+        }
+        catch (Exception ex)
+        {
+            IsRunning = false;
+            StatusMessage = ex.Message;
+            _log.Error($"主站启动失败：{ex.Message}");
+        }
+    }
+
+    public async Task StopAsync()
+    {
+        var server = _server;
+        _server = null;
+
+        if (server is not null)
+        {
+            server.SessionAdded -= OnSessionAdded;
+            server.SessionRemoved -= OnSessionRemoved;
+            server.SessionNotified -= OnSessionNotified;
+            await server.StopAsync().ConfigureAwait(true);
+            _log.Info("主站已停止监听。");
+        }
+
+        IsRunning = false;
+        StatusMessage = "主站已停止";
+        Slaves.Clear();
+    }
+
+    /// <summary>退出时同步停止主站服务。</summary>
+    public void ShutdownImmediate()
+    {
+        var server = _server;
+        _server = null;
+        if (server is null)
+        {
+            return;
+        }
+
+        try
+        {
+            server.StopAsync().GetAwaiter().GetResult();
+        }
+        catch
+        {
+            // 忽略退出异常。
+        }
+    }
+
+    public void NotifySettingsChanged()
+    {
+        OnPropertyChanged(nameof(SourceDirectory));
+        OnPropertyChanged(nameof(HasSourceDirectory));
+        OnPropertyChanged(nameof(ListenText));
+    }
+
+    private void OnSessionAdded(SlaveConnection session)
+    {
+        session.CommandFinished += OnCommandFinished;
+        UiDispatcher.Post(() =>
+        {
+            if (!Slaves.Contains(session))
+            {
+                Slaves.Add(session);
+            }
+
+            OnPropertyChanged(nameof(SlaveCount));
+            OnPropertyChanged(nameof(SlaveCountText));
+        });
+    }
+
+    private void OnSessionRemoved(SlaveConnection session)
+    {
+        session.CommandFinished -= OnCommandFinished;
+        UiDispatcher.Post(() =>
+        {
+            _pushedDefaultTargets.Remove(session.Id);
+            Slaves.Remove(session);
+            OnPropertyChanged(nameof(SlaveCount));
+            OnPropertyChanged(nameof(SlaveCountText));
+        });
+    }
+
+    private void OnSessionNotified(SlaveConnection session)
+        => UiDispatcher.Post(() => _ = ApplyDefaultTargetAsync(session));
+
+    /// <summary>一发即忘脚本的执行结果回报（从站侧脚本完成后异步到达）。</summary>
+    private void OnCommandFinished(SlaveConnection session, bool ok, string output)
+    {
+        if (ok)
+        {
+            _log.Success($"[{session.Name}] CMD 脚本执行完成：{output}");
+        }
+        else
+        {
+            _log.Error($"[{session.Name}] CMD 脚本执行失败：{output}");
+        }
+    }
+
+    /// <summary>从站没有可用的接收目录时，自动下发主站配置的默认目录。</summary>
+    private async Task ApplyDefaultTargetAsync(SlaveConnection session)
+    {
+        if (!session.NeedsTarget || !Slaves.Contains(session))
+        {
+            return;
+        }
+
+        var path = _settings.DefaultSlaveTargetDirectory;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            StatusMessage = $"从站 {session.Name} 的接收目录不可用，请右键或点击“设置目录”为其指定。";
+            return;
+        }
+
+        if (!_pushedDefaultTargets.Add(session.Id))
+        {
+            return;
+        }
+
+        _log.Info($"从站 {session.Name} 未配置可用的接收目录，正在下发默认目录：{path}");
+        var (ok, message) = await session.SetTargetAsync(path).ConfigureAwait(true);
+
+        if (ok)
+        {
+            _log.Success($"已为从站 {session.Name} 设置接收目录：{path}");
+            StatusMessage = $"已为 {session.Name} 设置接收目录";
+        }
+        else
+        {
+            // 不自动重试，避免从站反复上报导致循环；用户可手动“设置目录”。
+            _log.Warn($"为从站 {session.Name} 下发默认目录失败：{message}");
+            StatusMessage = $"为 {session.Name} 下发默认目录失败：{message}";
+        }
+    }
+
+    /// <summary>主站主页：分发前清空从站目标目录（保存到配置）。</summary>
+    public bool ClearTargetBeforeDeploy
+    {
+        get => _settings.ClearTargetBeforeDeploy;
+        set
+        {
+            if (_settings.ClearTargetBeforeDeploy == value)
+            {
+                return;
+            }
+
+            _settings.ClearTargetBeforeDeploy = value;
+            OnPropertyChanged();
+            _settingsService.Save(_settings);
+            _log.Info(value
+                ? "已开启“分发前清空目标目录”：每次分发会在前置脚本结束后清空从站接收目录内容。"
+                : "已关闭“分发前清空目标目录”。");
+        }
+    }
+
+    /// <summary>向单个从站分发（含前置/后置脚本联动）。</summary>
+    private async Task DeployToSlaveAsync(SlaveConnection session, DeployPackage package)
+    {
+        await session.DeployAsync(
+            package,
+            _settings.KillProcessPattern,
+            _settings.PreDeployScript,
+            _settings.PostDeployScript,
+            _settings.PostDeployExecutable,
+            ScriptGate,
+            _settings.ClearTargetBeforeDeploy).ConfigureAwait(true);
+    }
+
+    /// <summary>脚本执行失败时弹出三选一对话框（重试/继续/放弃）。</summary>
+    private string ScriptGate(string slaveName, string stageName, string output)
+    {
+        // gate 在后台线程被调用，弹窗必须回到 UI 线程。
+        return Application.Current.Dispatcher.Invoke(() =>
+        {
+            _log.Warn($"从站 {slaveName} 的{stageName}执行失败：{output}");
+            var decision = _dialogs.AskScriptDecision(slaveName, stageName, output);
+            _log.Info($"从站 {slaveName} 的{stageName}失败处理：{DecisionText(decision)}");
+            StatusMessage = $"从站 {slaveName} {stageName}失败：{DecisionText(decision)}";
+            return decision;
+        });
+    }
+
+    private static string DecisionText(string decision) => decision switch
+    {
+        "retry" => "重新执行",
+        "continue" => "继续执行",
+        _ => "放弃"
+    };
+
+    /// <summary>
+    /// 分发前确保从站有接收目录：从站未配置时下发主站默认目录（从站上会自动创建）；
+    /// 从站已配置自己的目录则不覆盖，目录不存在时由从站在执行前创建。
+    /// </summary>
+    private async Task EnsureDefaultTargetsAsync(IReadOnlyList<SlaveConnection> targets)
+    {
+        var defaultTarget = _settings.DefaultSlaveTargetDirectory;
+        if (string.IsNullOrWhiteSpace(defaultTarget))
+        {
+            return;
+        }
+
+        foreach (var session in targets)
+        {
+            // 只处理从站自己报告"尚未配置接收目录"的会话，不覆盖从站已设置的目录。
+            if (!session.NeedsTarget || _pushedDefaultTargets.Contains(session.Id))
+            {
+                continue;
+            }
+
+            _pushedDefaultTargets.Add(session.Id);
+            _log.Info($"从站 {session.Name} 未配置接收目录，先下发主站默认目录：{defaultTarget}");
+
+            var (ok, message) = await session.SetTargetAsync(defaultTarget).ConfigureAwait(true);
+            if (ok)
+            {
+                _log.Success($"已为从站 {session.Name} 设置接收目录：{defaultTarget}");
+            }
+            else
+            {
+                _log.Warn($"为从站 {session.Name} 下发默认目录失败：{message}");
+                StatusMessage = $"为 {session.Name} 下发默认目录失败：{message}";
+            }
+        }
+    }
+
+    /// <summary>手动设置某个从站的实际接收目录。</summary>
+    private async Task SetTargetAsync(object? parameter)
+    {
+        if (parameter is not SlaveConnection session)
+        {
+            return;
+        }
+        var initial = !string.IsNullOrWhiteSpace(session.RemoteTargetDirectory)
+            ? session.RemoteTargetDirectory
+            : _settings.DefaultSlaveTargetDirectory;
+
+        var input = _dialogs.PromptText("设置从站接收目录",
+            $"输入 {session.Name} 的接收目录（从站上不存在时会自动创建）：", initial);
+
+        if (input is null)
+        {
+            return;
+        }
+
+        var path = PathHelper.NormalizeDirectory(input);
+        var error = DirectoryInstaller.ValidateTargetDirectory(path);
+        if (error is not null)
+        {
+            _dialogs.ShowError("目录无效", error);
+            return;
+        }
+
+        _log.Info($"正在把从站 {session.Name} 的接收目录设置为：{path}");
+        var (ok, message) = await session.SetTargetAsync(path).ConfigureAwait(true);
+
+        if (ok)
+        {
+            StatusMessage = message;
+            _log.Success(message);
+        }
+        else
+        {
+            StatusMessage = $"设置接收目录失败：{message}";
+            _log.Warn($"设置 {session.Name} 的接收目录失败：{message}");
+            _dialogs.ShowError("设置失败", message);
+        }
+    }
+
+    private void BrowseSource()
+    {
+        var folder = _dialogs.PickFolder(_settings.SourceDirectory);
+        if (folder is null)
+        {
+            return;
+        }
+
+        _settings.SourceDirectory = folder;
+        _settingsService.Save(_settings);
+        OnPropertyChanged(nameof(SourceDirectory));
+        OnPropertyChanged(nameof(HasSourceDirectory));
+        _log.Info($"分发源目录已设置为：{folder}");
+    }
+
+    private void OpenSourceFolder()
+    {
+        var path = _settings.SourceDirectory;
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            _dialogs.ShowError("目录不存在", "请先设置有效的分发源目录。");
+            return;
+        }
+
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = path,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            _dialogs.ShowError("打开目录失败", ex.Message);
+        }
+    }
+
+    private async Task DistributeAsync()
+    {
+        if (!IsRunning || _server is null)
+        {
+            _dialogs.ShowError("主站未运行", "请先到设置中确认主站已启动。");
+            return;
+        }
+
+        var targets = Slaves.ToList();
+        if (targets.Count == 0)
+        {
+            _dialogs.ShowError("没有可用的从站", "请等待从站连接后再执行分发。");
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_settings.SourceDirectory) || !Directory.Exists(_settings.SourceDirectory))
+        {
+            _dialogs.ShowError("目录无效", "分发源目录不存在，请重新设置。");
+            return;
+        }
+
+        IsPackaging = true;
+        try
+        {
+            StatusMessage = "正在打包源目录…";
+            _log.Info($"开始打包目录：{_settings.SourceDirectory}");
+
+            var packageDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "FileDistribution", "packages");
+
+            var progress = new Progress<string>(text => StatusMessage = text);
+            var package = await PackageBuilder.BuildAsync(_settings.SourceDirectory, packageDirectory, progress)
+                .ConfigureAwait(true);
+
+            _lastPackage = package;
+            PackageInfo = $"{package.FileName} · {package.SizeText} · SHA256 {package.Sha256[..12]}…";
+            _log.Success($"打包完成：{package.FileName}（{package.SizeText}）");
+
+            await EnsureDefaultTargetsAsync(targets).ConfigureAwait(true);
+
+            StatusMessage = $"正在向 {targets.Count} 个从站分发…";
+            await Task.WhenAll(targets.Select(s => DeployToSlaveAsync(s, package))).ConfigureAwait(true);
+
+            var completed = targets.Count(s => s.Stage == SlaveStage.Completed);
+            var failed = targets.Count(s => s.Stage == SlaveStage.Failed);
+            StatusMessage = failed == 0
+                ? $"分发完成：{completed}/{targets.Count} 个从站成功"
+                : $"分发结束：成功 {completed} 个，失败 {failed} 个";
+
+            if (failed == 0)
+            {
+                _log.Success(StatusMessage);
+            }
+            else
+            {
+                _log.Warn(StatusMessage);
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"分发失败：{ex.Message}";
+            _log.Error($"分发失败：{ex.Message}");
+            _dialogs.ShowError("分发失败", ex.Message);
+        }
+        finally
+        {
+            IsPackaging = false;
+        }
+    }
+
+    /// <summary>只分发到指定的单个从站：已有分发包时直接复用，否则先打包源目录。</summary>
+    private async Task DeployOneAsync(object? parameter)
+    {
+        if (parameter is not SlaveConnection session)
+        {
+            return;
+        }
+
+        if (!session.CanAcceptJob)
+        {
+            _dialogs.ShowInfo("无法分发", "该从站正在执行任务或已断开连接。");
+            return;
+        }
+
+        var package = await EnsurePackageAsync().ConfigureAwait(true);
+        if (package is null)
+        {
+            return;
+        }
+
+        await EnsureDefaultTargetsAsync(new[] { session }).ConfigureAwait(true);
+
+        StatusMessage = $"正在向从站 {session.Name} 单独分发…";
+        await DeployToSlaveAsync(session, package).ConfigureAwait(true);
+
+        StatusMessage = session.Stage == SlaveStage.Completed
+            ? $"已分发到从站 {session.Name}"
+            : $"向从站 {session.Name} 单独分发失败";
+    }
+
+    /// <summary>获取可用的分发包：已有包且文件存在时复用，否则重新打包源目录；失败返回 null。</summary>
+    private async Task<DeployPackage?> EnsurePackageAsync()
+    {
+        if (_lastPackage is not null && File.Exists(_lastPackage.ZipPath))
+        {
+            return _lastPackage;
+        }
+
+        if (!IsRunning || _server is null)
+        {
+            _dialogs.ShowError("主站未运行", "请先到设置中确认主站已启动。");
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(_settings.SourceDirectory) || !Directory.Exists(_settings.SourceDirectory))
+        {
+            _dialogs.ShowError("目录无效", "分发源目录不存在，请重新设置。");
+            return null;
+        }
+
+        IsPackaging = true;
+        try
+        {
+            StatusMessage = "正在打包源目录…";
+            _log.Info($"开始打包目录：{_settings.SourceDirectory}");
+
+            var packageDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "FileDistribution", "packages");
+
+            var progress = new Progress<string>(text => StatusMessage = text);
+            var package = await PackageBuilder.BuildAsync(_settings.SourceDirectory, packageDirectory, progress)
+                .ConfigureAwait(true);
+
+            _lastPackage = package;
+            PackageInfo = $"{package.FileName} · {package.SizeText} · SHA256 {package.Sha256[..12]}…";
+            _log.Success($"打包完成：{package.FileName}（{package.SizeText}）");
+            return package;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"打包失败：{ex.Message}";
+            _log.Error($"打包失败：{ex.Message}");
+            _dialogs.ShowError("打包失败", ex.Message);
+            return null;
+        }
+        finally
+        {
+            IsPackaging = false;
+        }
+    }
+
+    /// <summary>把脚本目标下拉框与当前在线从站保持同步。</summary>
+    private void RefreshScriptTargets()
+    {
+        var previous = SelectedScriptTarget?.Slave;
+
+        ScriptTargets.Clear();
+        ScriptTargets.Add(new ScriptTargetOption("所有已连接从站", null));
+        foreach (var slave in Slaves)
+        {
+            ScriptTargets.Add(new ScriptTargetOption(slave.Name, slave));
+        }
+
+        SelectedScriptTarget = ScriptTargets.FirstOrDefault(t => t.Slave is not null && t.Slave == previous)
+                               ?? ScriptTargets[0];
+    }
+
+    /// <summary>启动时从配置载入 CMD 脚本列表。</summary>
+    private void LoadScriptsFromSettings()
+    {
+        foreach (var saved in _settings.CommandScripts)
+        {
+            if (saved is null || string.IsNullOrWhiteSpace(saved.Text))
+            {
+                continue;
+            }
+
+            var item = new ScriptItem(saved.Text);
+            if (int.TryParse(saved.IntervalText, out _) && saved.IntervalText.Trim().Length > 0)
+            {
+                item.IntervalText = saved.IntervalText;
+            }
+
+            HookScriptItem(item);
+            CommandScripts.Add(item);
+        }
+    }
+
+    private void HookScriptItem(ScriptItem item)
+        => item.PropertyChanged += OnScriptItemChanged;
+
+    private void OnScriptItemChanged(object? sender, PropertyChangedEventArgs e)
+        => ScheduleScriptsSave();
+
+    /// <summary>脚本内容/间隔变化后延迟 600ms 防抖写回配置，避免每个按键都写文件。</summary>
+    private void ScheduleScriptsSave()
+    {
+        _scriptsSaveCts?.Cancel();
+        // 注意：不能立即 Dispose——上一次的 Task.Delay(600, token) 可能仍持有该 token，
+        // 提前 Dispose 会抛 ObjectDisposedException；旧 CTS 交由 GC 回收。
+        var cts = new CancellationTokenSource();
+        _scriptsSaveCts = cts;
+
+        // 先在 UI 线程做快照，避免防抖到期时后台线程枚举 ObservableCollection 与用户增删/编辑冲突。
+        var snapshot = CommandScripts
+            .Where(s => !string.IsNullOrWhiteSpace(s.Text))
+            .Select(s => new CommandScriptSetting { Text = s.Text, IntervalText = s.IntervalText })
+            .ToList();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(600, cts.Token).ConfigureAwait(false);
+                PersistScripts(snapshot);
+            }
+            catch (OperationCanceledException)
+            {
+                // 已被更新的修改取代。
+            }
+            catch (Exception ex)
+            {
+                _log.Error($"保存脚本配置失败：{ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>强制升级从站：GUI 从站打包主站程序目录，控制台从站打包主站目录下 Console\ 内的控制台版本；
+    /// 均排除参数文件与临时目录，从站自行替换重启。仅当从站版本低于对应升级包版本时可执行。</summary>
+    private async Task UpgradeSlaveAsync(object? parameter)
+    {
+        if (parameter is not SlaveConnection slave)
+        {
+            return;
+        }
+
+        if (!IsRunning)
+        {
+            _dialogs.ShowError("主站未运行", "请先启动主站再执行升级。");
+            return;
+        }
+
+        string appDir;
+        string targetVersionText;
+
+        if (slave.IsConsoleClient)
+        {
+            // 控制台从站：升级源为主站目录下 Console\ 内的完整控制台版本。
+            SlaveConnection.ConsoleTargetVersion = DetectConsolePackageVersion();
+            if (SlaveConnection.ConsoleTargetVersion is null)
+            {
+                _dialogs.ShowError("无控制台升级包",
+                    "主站目录下未找到 Console\\FileDistribution.SlaveConsole.exe，无法升级控制台从站。");
+                return;
+            }
+
+            appDir = Path.Combine(AppContext.BaseDirectory, "Console");
+            targetVersionText = SlaveConnection.ConsoleTargetVersion.ToString()!;
+        }
+        else
+        {
+            appDir = AppContext.BaseDirectory;
+            targetVersionText = BuildInfo.Version;
+        }
+
+        if (!slave.NeedsUpgrade)
+        {
+            _dialogs.ShowError("无需升级",
+                $"{slave.Name} 的版本（{slave.AppVersion}）不低于升级包版本（{targetVersionText}），无需升级。");
+            return;
+        }
+
+        if (!Directory.Exists(appDir))
+        {
+            _dialogs.ShowError("升级源目录无效", $"升级源目录不存在：{appDir}");
+            return;
+        }
+
+        var packageDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "FileDistribution", "packages");
+
+        IsPackaging = true;
+        try
+        {
+            StatusMessage = $"正在打包升级源目录（{targetVersionText}）用于升级 {slave.Name}…";
+            _log.Info($"开始打包 {appDir} 用于升级：{slave.Name}（当前版本 {slave.AppVersion} → {targetVersionText}）");
+
+            var progress = new Progress<string>(text => StatusMessage = text);
+            var filter = CreateUpgradeFilter(appDir, excludeConsoleDirs: !slave.IsConsoleClient);
+            var package = await PackageBuilder.BuildAsync(
+                    appDir, packageDirectory, progress, CancellationToken.None,
+                    filter, "upgrade")
+                .ConfigureAwait(true);
+
+            _log.Info($"升级包已生成：{package.FileName}（{package.SizeText}）");
+
+            StatusMessage = $"正在向 {slave.Name} 发送升级包…";
+            await slave.SendUpgradeAsync(package).ConfigureAwait(true);
+
+            if (slave.Stage == SlaveStage.Completed)
+            {
+                _log.Success($"升级指令已下发给 {slave.Name}：从站将自动退出、替换程序并重启上线。");
+                StatusMessage = $"已向 {slave.Name} 下发升级指令，等待其重启上线";
+            }
+            else
+            {
+                _log.Error($"升级 {slave.Name} 失败：{slave.ErrorMessage}");
+                StatusMessage = $"升级 {slave.Name} 失败：{slave.ErrorMessage}";
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"升级 {slave.Name} 失败：{ex.Message}");
+            StatusMessage = $"升级 {slave.Name} 失败：{ex.Message}";
+        }
+        finally
+        {
+            IsPackaging = false;
+        }
+    }
+
+    /// <summary>升级包文件过滤：排除参数文件与临时目录；打包主站目录时再排除控制台从站部署目录（Console），
+    /// 打包 Console 目录本身时不排除。相对路径按打包根目录计算。</summary>
+    private static Func<string, bool> CreateUpgradeFilter(string root, bool excludeConsoleDirs)
+    {
+        return path =>
+        {
+            var name = Path.GetFileName(path);
+            if (name.Equals("settings.json", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("settings.json.tmp", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var relative = Path.GetRelativePath(root, path);
+            var first = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+
+            if (first.Equals("tmp", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // 仅在打包主站目录（GUI 从站升级）时排除控制台从站部署目录。
+            if (excludeConsoleDirs &&
+                (first.Equals("console", StringComparison.OrdinalIgnoreCase) ||
+                 first.Equals("slaveconsole", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            return true;
+        };
+    }
+
+    /// <summary>扫描主站目录下 Console\FileDistribution.SlaveConsole.exe 的版本号，作为控制台从站的升级目标版本。</summary>
+    private static Version? DetectConsolePackageVersion()
+    {
+        try
+        {
+            var consoleExe = Path.Combine(
+                AppContext.BaseDirectory, "Console", "FileDistribution.SlaveConsole.exe");
+            if (!File.Exists(consoleExe))
+            {
+                return null;
+            }
+
+            var version = FileVersionInfo.GetVersionInfo(consoleExe).ProductVersion;
+            return Version.TryParse(version, out var parsed) ? parsed : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>把脚本列表同步进配置并写盘（UI 线程直接调用时现做快照）。</summary>
+    private void PersistScripts()
+        => PersistScripts(CommandScripts
+            .Where(s => !string.IsNullOrWhiteSpace(s.Text))
+            .Select(s => new CommandScriptSetting { Text = s.Text, IntervalText = s.IntervalText })
+            .ToList());
+
+    private void PersistScripts(IReadOnlyList<CommandScriptSetting> snapshot)
+    {
+        _settings.CommandScripts = snapshot.ToList();
+        _settingsService.Save(_settings);
+    }
+
+    private void AddScript()
+    {
+        var item = new ScriptItem();
+        HookScriptItem(item);
+        CommandScripts.Add(item);
+        PersistScripts();
+    }
+
+    private void RemoveScript(object? parameter)
+    {
+        if (parameter is ScriptItem item)
+        {
+            item.PropertyChanged -= OnScriptItemChanged;
+            CommandScripts.Remove(item);
+            PersistScripts();
+        }
+    }
+
+    private List<SlaveConnection> ResolveScriptTargets()
+    {
+        if (SelectedScriptTarget?.Slave is { } single)
+        {
+            return new List<SlaveConnection> { single };
+        }
+
+        return Slaves.ToList();
+    }
+
+    /// <summary>把列表中选中的一条脚本下发给目标从站执行。</summary>
+    private async Task SendScriptAsync(object? parameter)
+    {
+        if (IsSendingScripts)
+        {
+            return;
+        }
+
+        if (parameter is not ScriptItem item || string.IsNullOrWhiteSpace(item.Text))
+        {
+            _dialogs.ShowError("无法发送", "脚本内容为空，请先填写一行 CMD 脚本。");
+            return;
+        }
+
+        var targets = ResolveScriptTargets();
+        if (targets.Count == 0)
+        {
+            _dialogs.ShowError("没有可用的从站", "请等待从站连接后再执行。");
+            return;
+        }
+
+        IsSendingScripts = true;
+        try
+        {
+            StatusMessage = $"正在向 {targets.Count} 个从站下发脚本：{item.Text}";
+            var failed = 0;
+
+            foreach (var slave in targets)
+            {
+                var (ok, output) = await slave.RunCommandAsync(item.Text).ConfigureAwait(true);
+                item.SetResult(slave.Name, ok, output);
+
+                if (ok)
+                {
+                    _log.Success($"[{slave.Name}] CMD 脚本执行成功：{output}");
+                }
+                else
+                {
+                    failed++;
+                    _log.Error($"[{slave.Name}] CMD 脚本执行失败：{output}");
+                }
+            }
+
+            StatusMessage = failed == 0
+                ? "CMD 脚本下发完成，全部成功"
+                : $"CMD 脚本下发完成，{failed} 个从站执行失败";
+        }
+        finally
+        {
+            IsSendingScripts = false;
+        }
+    }
+
+    /// <summary>把列表中全部脚本按顺序批量下发给目标从站，每条执行完成后等待设定间隔再执行下一条。</summary>
+    private async Task RunBatchAsync()
+    {
+        if (IsSendingScripts)
+        {
+            return;
+        }
+
+        var targets = ResolveScriptTargets();
+        if (targets.Count == 0)
+        {
+            _dialogs.ShowError("没有可用的从站", "请等待从站连接后再执行。");
+            return;
+        }
+
+        var scripts = CommandScripts.Where(s => !string.IsNullOrWhiteSpace(s.Text)).ToList();
+        if (scripts.Count == 0)
+        {
+            _dialogs.ShowError("脚本列表为空", "请先添加脚本内容。");
+            return;
+        }
+
+        foreach (var script in scripts)
+        {
+            if (!script.TryGetIntervalSeconds(out _))
+            {
+                _dialogs.ShowError("间隔无效",
+                    $"脚本“{TruncateForDialog(script.Text)}”的间隔必须是大于等于 0 的整数（秒）。");
+                return;
+            }
+        }
+
+        IsSendingScripts = true;
+        try
+        {
+            StatusMessage = $"开始批量下发 {scripts.Count} 条脚本到 {targets.Count} 个从站（按各条间隔依次执行）…";
+            await Task.WhenAll(targets.Select(t => RunBatchOnSlaveAsync(t, scripts)))
+                .ConfigureAwait(true);
+            StatusMessage = "批量脚本下发完成";
+        }
+        finally
+        {
+            IsSendingScripts = false;
+        }
+    }
+
+    /// <summary>批量下发：一发即忘，不等执行结果；按每条自己的间隔依次发出。</summary>
+    private async Task RunBatchOnSlaveAsync(SlaveConnection slave, IReadOnlyList<ScriptItem> scripts)
+    {
+        for (var i = 0; i < scripts.Count; i++)
+        {
+            var item = scripts[i];
+            _ = item.TryGetIntervalSeconds(out var intervalSeconds);
+            _log.Info($"向 {slave.Name} 下发脚本 [{i + 1}/{scripts.Count}]：{item.Text}");
+
+            await slave.SendCommandAsync(item.Text).ConfigureAwait(true);
+
+            // 本条发出后等待它自己的间隔再发下一条（最后一条不等待）；执行结果经 CommandFinished 异步回报。
+            if (i < scripts.Count - 1 && intervalSeconds > 0)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(intervalSeconds)).ConfigureAwait(true);
+            }
+        }
+    }
+
+    private static string TruncateForDialog(string text)
+        => text.Length > 30 ? text[..30] + "…" : text;
+
+    private async Task RetryAsync(object? parameter)
+    {
+        if (parameter is not SlaveConnection session)
+        {
+            return;
+        }
+
+        if (_lastPackage is null || !File.Exists(_lastPackage.ZipPath))
+        {
+            _dialogs.ShowError("没有可重试的分发包", "请先执行一次分发，生成压缩包后才能重试。");
+            return;
+        }
+
+        if (!session.CanAcceptJob)
+        {
+            _dialogs.ShowInfo("无法重试", "该从站正在执行任务或已断开连接。");
+            return;
+        }
+
+        _log.Info($"正在重试从站 {session.Name}…");
+        StatusMessage = $"正在重试从站 {session.Name}…";
+        await DeployToSlaveAsync(session, _lastPackage).ConfigureAwait(true);
+
+        StatusMessage = session.Stage == SlaveStage.Completed
+            ? $"从站 {session.Name} 重试成功"
+            : $"从站 {session.Name} 重试失败";
+    }
+
+    private async Task KickAsync(object? parameter)
+    {
+        if (parameter is not SlaveConnection session || _server is null)
+        {
+            return;
+        }
+
+        if (!_dialogs.Confirm("移出从站", $"确定要把 {session.Name}（{session.RemoteAddress}）从分发列表中移除吗？"))
+        {
+            return;
+        }
+
+        _log.Warn($"正在移除从站：{session.Name}（{session.RemoteAddress}）");
+        await _server.KickAsync(session).ConfigureAwait(true);
+        Slaves.Remove(session);
+        OnPropertyChanged(nameof(SlaveCount));
+        OnPropertyChanged(nameof(SlaveCountText));
+    }
+
+    private void ClearFinished()
+    {
+        foreach (var session in Slaves.Where(s => s.Stage is SlaveStage.Completed or SlaveStage.Failed).ToList())
+        {
+            Slaves.Remove(session);
+        }
+    }
+}
