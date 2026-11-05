@@ -30,6 +30,12 @@ public sealed class BeaconMessage
     public string Version { get; set; } = string.Empty;
 
     public int SlaveCount { get; set; }
+
+    /// <summary>QUIC（UDP）备用通道端口；0 表示主站未启用 QUIC。旧版本从站会忽略该字段。</summary>
+    public int QuicPort { get; set; }
+
+    /// <summary>主站 QUIC 证书指纹（SHA1），从站用于固定校验；空表示未启用 QUIC。</summary>
+    public string? QuicThumbprint { get; set; }
 }
 
 /// <summary>从站侧发现结果。</summary>
@@ -46,6 +52,12 @@ public sealed class MasterBeacon
     public string MachineName { get; set; } = string.Empty;
 
     public int SlaveCount { get; set; }
+
+    /// <summary>主站 QUIC（UDP）备用通道端口；0 表示未提供。</summary>
+    public int QuicPort { get; set; }
+
+    /// <summary>主站 QUIC 证书指纹；空表示未提供。</summary>
+    public string? QuicThumbprint { get; set; }
 
     public DateTime LastSeen { get; set; }
 

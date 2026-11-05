@@ -9,7 +9,7 @@ public sealed class ManualMasterItem : ObservableObject
 
     public ManualMasterItem(string address) => Address = address;
 
-    /// <summary>形如 192.168.1.10:5178。</summary>
+    /// <summary>形如 192.168.1.10:5177（连接端口）。</summary>
     public string Address { get; }
 
     public string Host => Address[..Address.LastIndexOf(':')];

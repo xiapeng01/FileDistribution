@@ -267,6 +267,20 @@ public sealed class SettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>从站：开机自启动。保存时自动写入/移除当前用户注册表 Run 键。</summary>
+    public bool AutoStartOnBoot
+    {
+        get => _draft.AutoStartOnBoot;
+        set
+        {
+            if (_draft.AutoStartOnBoot != value)
+            {
+                _draft.AutoStartOnBoot = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
     /// <summary>开启“以管理员权限启动”时询问是否立即提权重启。</summary>
     private void AskRestartAsAdmin()
     {
@@ -311,6 +325,7 @@ public sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(PostDeployExecutable));
         OnPropertyChanged(nameof(KillProcessPattern));
         OnPropertyChanged(nameof(RunAsAdmin));
+        OnPropertyChanged(nameof(AutoStartOnBoot));
     }
 
     private void BrowseSource()
@@ -371,6 +386,18 @@ public sealed class SettingsViewModel : ObservableObject
         {
             _dialogs.ShowError("保存失败", "无法写入配置文件，请检查应用目录的写入权限。");
             return false;
+        }
+
+        // 开机自启动：参数变化时立即同步注册表 Run 键。
+        if (AutoStartHelper.Apply(_settings.AutoStartOnBoot))
+        {
+            _log.Info(_settings.AutoStartOnBoot
+                ? "已设置开机自启动（当前用户注册表 Run 键）。"
+                : "已取消开机自启动。");
+        }
+        else
+        {
+            _log.Warn("开机自启动设置失败：注册表不可写。");
         }
 
         _log.Success("设置已保存，正在应用…");
@@ -434,11 +461,11 @@ public sealed class SettingsViewModel : ObservableObject
             }
         }
 
-        var endpoints = NetworkHelper.ParseEndpoints(ExtraMasterEndpoints, discoveryPort, out var invalidCount);
+        var endpoints = NetworkHelper.ParseEndpoints(ExtraMasterEndpoints, _draft.TcpPort, out var invalidCount);
         if (invalidCount > 0)
         {
             _dialogs.ShowError("设置无效",
-                $"有 {invalidCount} 个附加扫描地址格式不正确，请使用“IP”或“IP:端口”，例如 192.168.1.10:5178。");
+                $"有 {invalidCount} 个附加扫描地址格式不正确，请使用“IP”或“IP:端口”，例如 192.168.1.10:{_draft.TcpPort}。");
             return false;
         }
 

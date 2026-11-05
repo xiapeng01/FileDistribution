@@ -180,14 +180,52 @@ public sealed class SlaveDiscoveryService : IAsyncDisposable
             }
         }
 
-        using var window = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        window.CancelAfter(TimeSpan.FromMilliseconds(900));
+        await CollectRepliesAsync(udp, result, TimeSpan.FromMilliseconds(900), cancellationToken)
+            .ConfigureAwait(false);
+
+        // 广播无应答时的兜底：路由器 AP 隔离、交换机禁广播等会丢弃广播但放行单播，
+        // 此时对本机各网卡所在子网做全段单播探测，不依赖广播也能发现主站。
+        if (result.Count == 0 && !cancellationToken.IsCancellationRequested)
+        {
+            var sweepTargets = NetworkHelper.GetSubnetProbeAddresses();
+            foreach (var address in sweepTargets)
+            {
+                try
+                {
+                    await udp.SendAsync(payload, new IPEndPoint(address, discoveryPort), cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 个别地址不可达时忽略。
+                }
+            }
+
+            if (sweepTargets.Count > 0)
+            {
+                await CollectRepliesAsync(udp, result, TimeSpan.FromSeconds(1.2), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        return result
+            .GroupBy(b => b.EndpointText, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+    }
+
+    /// <summary>在指定时间窗口内收集主站的发现应答并追加到结果列表。</summary>
+    private static async Task CollectRepliesAsync(UdpClient udp, List<MasterBeacon> result, TimeSpan window,
+        CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(window);
 
         try
         {
-            while (!window.IsCancellationRequested)
+            while (!timeout.IsCancellationRequested)
             {
-                var received = await udp.ReceiveAsync(window.Token).ConfigureAwait(false);
+                var received = await udp.ReceiveAsync(timeout.Token).ConfigureAwait(false);
                 try
                 {
                     var text = Encoding.UTF8.GetString(received.Buffer);
@@ -206,6 +244,8 @@ public sealed class SlaveDiscoveryService : IAsyncDisposable
                         Port = beacon.Port,
                         MachineName = beacon.MachineName,
                         SlaveCount = beacon.SlaveCount,
+                        QuicPort = beacon.QuicPort,
+                        QuicThumbprint = beacon.QuicThumbprint,
                         LastSeen = DateTime.Now
                     });
                 }
@@ -223,11 +263,6 @@ public sealed class SlaveDiscoveryService : IAsyncDisposable
         {
             // 取消时 socket 可能被中断。
         }
-
-        return result
-            .GroupBy(b => b.EndpointText, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.First())
-            .ToList();
     }
 
     /// <summary>直接探测一个主站地址，返回主站应答信息；超时或无应答返回 null。</summary>
@@ -280,6 +315,8 @@ public sealed class SlaveDiscoveryService : IAsyncDisposable
                     Port = beacon.Port,
                     MachineName = beacon.MachineName,
                     SlaveCount = beacon.SlaveCount,
+                    QuicPort = beacon.QuicPort,
+                    QuicThumbprint = beacon.QuicThumbprint,
                     LastSeen = DateTime.Now
                 };
             }

@@ -27,7 +27,9 @@ public sealed class SlaveViewModel : ObservableObject
     private CancellationTokenSource? _autoCts;
     private bool _choiceShown;
     private int _lastCandidateCount;
+    private int _emptyScanRounds;
     private DateTime _nextDirectAttemptUtc = DateTime.MinValue;
+    private DateTime _nextManualAttemptUtc = DateTime.MinValue;
     private bool _isConnected;
     private bool _isConnecting;
     private bool _isScanning;
@@ -236,7 +238,7 @@ public sealed class SlaveViewModel : ObservableObject
         {
             var extras = NetworkHelper.ParseEndpoints(_settings.ExtraMasterEndpoints, _settings.DiscoveryPort, out _);
             var extra = extras.Count > 0 ? $" + {extras.Count} 个指定地址" : string.Empty;
-            return $"每 {_settings.ScanIntervalSeconds} 秒扫描本机所有可用网络{extra} · UDP {_settings.DiscoveryPort}";
+            return $"每 {_settings.ScanIntervalSeconds} 秒扫描本机所有可用网络{extra} · UDP {_settings.DiscoveryPort}（广播 + 网段单播兜底）";
         }
     }
 
@@ -249,7 +251,7 @@ public sealed class SlaveViewModel : ObservableObject
             return;
         }
 
-        var extras = NetworkHelper.ParseEndpoints(_settings.ExtraMasterEndpoints, _settings.DiscoveryPort,
+        var extras = NetworkHelper.ParseEndpoints(_settings.ExtraMasterEndpoints, _settings.TcpPort,
             out var invalidEndpoints);
 
         _discovery.MastersChanged += OnMastersChanged;
@@ -257,6 +259,7 @@ public sealed class SlaveViewModel : ObservableObject
         IsScanning = true;
         IsAutoConnect = true;
         _nextDirectAttemptUtc = DateTime.MinValue;
+        _nextManualAttemptUtc = DateTime.MinValue;
         StatusText = "正在扫描局域网主站…";
         StatusDetail = $"UDP 探测端口 {_settings.DiscoveryPort}";
         Detail = "未连接";
@@ -266,12 +269,12 @@ public sealed class SlaveViewModel : ObservableObject
         _ = AutoConnectLoopAsync(_autoCts.Token);
 
         _log.Info(extras.Count == 0
-            ? $"从站已启动，扫描本机所有可用网络的广播地址（UDP {_settings.DiscoveryPort}，间隔 {_settings.ScanIntervalSeconds} 秒）"
+            ? $"从站已启动，扫描本机所有可用网络的广播地址（UDP {_settings.DiscoveryPort}，间隔 {_settings.ScanIntervalSeconds} 秒，广播无应答时自动网段单播兜底）"
             : $"从站已启动，扫描本机所有可用网络 + {extras.Count} 个指定主站地址（UDP {_settings.DiscoveryPort}，间隔 {_settings.ScanIntervalSeconds} 秒）");
 
         if (invalidEndpoints > 0)
         {
-            _log.Warn($"有 {invalidEndpoints} 个附加扫描地址格式不正确，已忽略（应形如 192.168.1.10:5178）。");
+            _log.Warn($"有 {invalidEndpoints} 个附加扫描地址格式不正确，已忽略（应形如 192.168.1.10:{_settings.TcpPort}）。");
         }
 
         if (TryGetRememberedBeacon(out var remembered))
@@ -408,7 +411,7 @@ public sealed class SlaveViewModel : ObservableObject
     #region 手动主站列表
 
     private List<IPEndPoint> ParseManualEndpoints() =>
-        new(NetworkHelper.ParseEndpoints(_settings.ExtraMasterEndpoints, _settings.DiscoveryPort, out _));
+        new(NetworkHelper.ParseEndpoints(_settings.ExtraMasterEndpoints, _settings.TcpPort, out _));
 
     /// <summary>从配置重建手动主站列表，并同步到扫描服务。</summary>
     private void RefreshManualMasters(IReadOnlyList<MasterBeacon>? masters = null)
@@ -428,12 +431,17 @@ public sealed class SlaveViewModel : ObservableObject
 
     private void UpdateManualOnlineStates(IReadOnlyList<MasterBeacon> masters)
     {
+        var agent = _agent;
         foreach (var item in ManualMasters)
         {
-            item.IsOnline = masters.Any(master =>
-                IPAddress.TryParse(item.Host, out var expected) &&
-                IPAddress.TryParse(master.Host, out var actual) &&
-                expected.Equals(actual));
+            item.IsOnline =
+                // 扫描发现（按 IP 匹配）。
+                (IPAddress.TryParse(item.Host, out var expected) &&
+                 masters.Any(master =>
+                     IPAddress.TryParse(master.Host, out var actual) && expected.Equals(actual))) ||
+                // 直连成功：当前已连接主站的地址与手动地址一致。
+                (agent is { IsConnected: true } &&
+                 string.Equals(agent.MasterHost, item.Host, StringComparison.OrdinalIgnoreCase));
         }
     }
 
@@ -444,17 +452,17 @@ public sealed class SlaveViewModel : ObservableObject
     private async Task AddManualMasterAsync()
     {
         var input = _dialogs.PromptText("添加主站",
-            $"输入主站地址（IP 或 IP:发现端口，默认端口 {_settings.DiscoveryPort}）：", string.Empty);
+            $"输入主站地址（IP 或 IP:连接端口，默认端口 {_settings.TcpPort}）：", string.Empty);
 
         if (string.IsNullOrWhiteSpace(input))
         {
             return;
         }
 
-        var endpoints = NetworkHelper.ParseEndpoints(input, _settings.DiscoveryPort, out var invalid);
+        var endpoints = NetworkHelper.ParseEndpoints(input, _settings.TcpPort, out var invalid);
         if (invalid > 0 || endpoints.Count == 0)
         {
-            _dialogs.ShowError("地址无效", "请输入有效的 IPv4 地址，例如 192.168.1.10 或 192.168.1.10:5178。");
+            _dialogs.ShowError("地址无效", $"请输入有效的 IPv4 地址，例如 192.168.1.10 或 192.168.1.10:{_settings.TcpPort}。");
             return;
         }
 
@@ -556,6 +564,9 @@ public sealed class SlaveViewModel : ObservableObject
         RefreshManualMasters();
         OnPropertyChanged(nameof(ScanHint));
         _log.Info(message);
+
+        // 手动列表变化后立即触发一轮直连尝试。
+        _nextManualAttemptUtc = DateTime.MinValue;
     }
 
     #endregion
@@ -582,9 +593,19 @@ public sealed class SlaveViewModel : ObservableObject
 
         if (!IsConnected && !IsConnecting)
         {
-            StatusDetail = masters.Count == 0
-                ? "未发现主站，持续扫描中…"
-                : $"发现 {masters.Count} 个主站，正在选择…";
+            if (masters.Count == 0)
+            {
+                _emptyScanRounds++;
+                // 长时间扫不到时提示最常见的环境原因：防火墙拦掉了主站的单播应答。
+                StatusDetail = _emptyScanRounds >= 5
+                    ? "未发现主站，持续扫描中…（若主站与本机不在同一台机器，通常是防火墙拦截了发现应答，请在两台机器上都放行本程序的入站通信）"
+                    : "未发现主站，持续扫描中…";
+            }
+            else
+            {
+                _emptyScanRounds = 0;
+                StatusDetail = $"发现 {masters.Count} 个主站，正在选择…";
+            }
         }
     }
 
@@ -603,39 +624,48 @@ public sealed class SlaveViewModel : ObservableObject
             {
                 if (IsAutoConnect && !IsConnected && !IsConnecting)
                 {
-                    var candidates = Masters.ToList();
-                    if (candidates.Count > 0)
+                    // 手动添加的主站优先：直连尝试并以结果为准，而不是只依赖 UDP 扫描被动发现。
+                    if (DateTime.UtcNow >= _nextManualAttemptUtc)
                     {
-                        var remembered = FindRemembered(candidates);
-                        if (remembered is not null)
+                        await TryConnectManualMastersAsync(Masters.ToList()).ConfigureAwait(true);
+                    }
+
+                    if (!IsConnected && !IsConnecting)
+                    {
+                        var candidates = Masters.ToList();
+                        if (candidates.Count > 0)
                         {
-                            await ConnectAsync(remembered, automatic: true).ConfigureAwait(true);
-                        }
-                        else if (candidates.Count == 1)
-                        {
-                            await ConnectAsync(candidates[0], automatic: true).ConfigureAwait(true);
-                        }
-                        else if (!_choiceShown)
-                        {
-                            _choiceShown = true;
-                            StatusText = "发现多个主站，请选择要连接的主站";
-                            var pick = _dialogs.PickMaster(candidates);
-                            if (pick is not null)
+                            var remembered = FindRemembered(candidates);
+                            if (remembered is not null)
                             {
-                                await ConnectAsync(pick, automatic: false).ConfigureAwait(true);
+                                await ConnectAsync(remembered, automatic: true).ConfigureAwait(true);
+                            }
+                            else if (candidates.Count == 1)
+                            {
+                                await ConnectAsync(candidates[0], automatic: true).ConfigureAwait(true);
+                            }
+                            else if (!_choiceShown)
+                            {
+                                _choiceShown = true;
+                                StatusText = "发现多个主站，请选择要连接的主站";
+                                var pick = _dialogs.PickMaster(candidates);
+                                if (pick is not null)
+                                {
+                                    await ConnectAsync(pick, automatic: false).ConfigureAwait(true);
+                                }
                             }
                         }
-                    }
-                    else if (TryGetRememberedBeacon(out var rememberedBeacon) &&
-                             DateTime.UtcNow >= _nextDirectAttemptUtc)
-                    {
-                        // 尚未扫描到主站时，先直连上次成功连接过的主站。
-                        _nextDirectAttemptUtc = DateTime.UtcNow.AddSeconds(15);
-                        await ConnectAsync(rememberedBeacon, automatic: true).ConfigureAwait(true);
-
-                        if (!IsConnected && !IsConnecting)
+                        else if (TryGetRememberedBeacon(out var rememberedBeacon) &&
+                                 DateTime.UtcNow >= _nextDirectAttemptUtc)
                         {
-                            StatusText = "上次的主站暂不可达，继续扫描局域网…";
+                            // 尚未扫描到主站时，先直连上次成功连接过的主站。
+                            _nextDirectAttemptUtc = DateTime.UtcNow.AddSeconds(15);
+                            await ConnectAsync(rememberedBeacon, automatic: true).ConfigureAwait(true);
+
+                            if (!IsConnected && !IsConnecting)
+                            {
+                                StatusText = "上次的主站暂不可达，继续扫描局域网…";
+                            }
                         }
                     }
                 }
@@ -682,6 +712,62 @@ public sealed class SlaveViewModel : ObservableObject
         };
 
         return true;
+    }
+
+    /// <summary>
+    /// 主动直连手动添加的主站（不依赖 UDP 扫描被动发现）：
+    /// 逐个尝试，连通即接入；全部失败则稍后随扫描周期再试。
+    /// 已出现在扫描结果中的手动地址交给常规自动连接流程，避免重复探测。
+    /// </summary>
+    private async Task TryConnectManualMastersAsync(IReadOnlyList<MasterBeacon> candidates)
+    {
+        _nextManualAttemptUtc = DateTime.UtcNow.AddSeconds(15);
+
+        var manual = ParseManualEndpoints();
+        if (manual.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var endpoint in manual)
+        {
+            var addressText = endpoint.Address.ToString();
+            var endpointText = $"{addressText}:{endpoint.Port}";
+
+            // 已被扫描发现的手动地址由常规流程连接，无需重复直连。
+            if (candidates.Any(c =>
+                    string.Equals(c.Host, addressText, StringComparison.OrdinalIgnoreCase) &&
+                    c.Port == endpoint.Port))
+            {
+                continue;
+            }
+
+            StatusText = $"正在尝试连接手动添加的主站 {endpointText}…";
+            _log.Info($"正在直连手动添加的主站 {endpointText}…");
+
+            // 先探测（拿到真实 TCP 端口）；UDP 发现无应答时也按填写地址直接尝试 TCP 连接。
+            var beacon = await _discovery
+                .ProbeDirectAsync(endpoint, _settings.DiscoveryPort, TimeSpan.FromSeconds(2))
+                .ConfigureAwait(true)
+                ?? new MasterBeacon
+                {
+                    Host = addressText,
+                    Port = endpoint.Port,
+                    Name = endpointText,
+                    LastSeen = DateTime.Now
+                };
+
+            await ConnectAsync(beacon, automatic: true).ConfigureAwait(true);
+
+            if (IsConnected)
+            {
+                _log.Success($"已连接手动添加的主站：{beacon.Name}（{beacon.Host}:{beacon.Port}）");
+                UpdateManualOnlineStates(Masters.ToList());
+                return;
+            }
+
+            _log.Warn($"手动添加的主站 {endpointText} 暂不可达，继续扫描局域网…");
+        }
     }
 
     private MasterBeacon? FindRemembered(IReadOnlyList<MasterBeacon> candidates)
@@ -747,7 +833,7 @@ public sealed class SlaveViewModel : ObservableObject
 
         try
         {
-            await agent.ConnectAsync(beacon.Host, beacon.Port, _settings.ClientName, _settings.TargetDirectory)
+            await agent.ConnectAsync(beacon, _settings.ClientName, _settings.TargetDirectory)
                 .ConfigureAwait(true);
 
             _agent = agent;

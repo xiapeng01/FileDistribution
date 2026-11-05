@@ -6,8 +6,10 @@ using System.Security.Cryptography;
 using System.Text;
 using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
+using FileDistribution.Core.Discovery;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Protocol;
+using FileDistribution.Core.Transport;
 using FileDistribution.Services;
 
 namespace FileDistribution.Core.Slave;
@@ -16,7 +18,8 @@ namespace FileDistribution.Core.Slave;
 public sealed class SlaveAgent : IAsyncDisposable
 {
     private readonly LogService _log;
-    private TcpClient? _client;
+    private TcpClient? _tcpClient;
+    private QuicClientSession? _quicSession;
     private FrameChannel? _channel;
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
@@ -75,35 +78,99 @@ public sealed class SlaveAgent : IAsyncDisposable
 
     private TaskCompletionSource<string?>? _scriptDecisionSource;
 
+    public Task ConnectAsync(MasterBeacon beacon, string clientName, string targetDirectory,
+        CancellationToken cancellationToken = default)
+        => ConnectAsync(beacon.Host, beacon.Port, clientName, targetDirectory, cancellationToken,
+            beacon.QuicPort, beacon.QuicThumbprint);
+
     public async Task ConnectAsync(
         string host,
         int port,
         string clientName,
         string targetDirectory,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int quicPort = 0,
+        string? quicThumbprint = null)
     {
         _clientName = string.IsNullOrWhiteSpace(clientName) ? Environment.MachineName : clientName;
         TargetDirectory = targetDirectory;
         MasterHost = host;
         MasterPort = port;
 
-        var client = new TcpClient();
+        TcpClient? client = null;
+        QuicClientSession? session = null;
         FrameChannel? channel = null;
 
         try
         {
-            await client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
-            client.NoDelay = true;
-            try
+            Stream stream;
+            var quicAvailable = quicPort > 0 && QuicTransport.IsSupported;
+
+            if (quicAvailable)
             {
-                client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                // TCP 优先：给 5 秒短超时，连不上立即回退 QUIC（UDP）。
+                try
+                {
+                    client = new TcpClient();
+                    using var tcpTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    tcpTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                    await client.ConnectAsync(host, port, tcpTimeout.Token).ConfigureAwait(false);
+
+                    stream = client.GetStream();
+                    TransportName = "TCP";
+                }
+                catch (Exception tcpEx) when (!cancellationToken.IsCancellationRequested)
+                {
+                    if (client is not null)
+                    {
+                        try
+                        {
+                            client.Close();
+                        }
+                        catch
+                        {
+                            // 忽略。
+                        }
+
+                        client = null;
+                    }
+
+                    try
+                    {
+                        session = await QuicTransport.ConnectClientAsync(host, quicPort, quicThumbprint, cancellationToken)
+                            .ConfigureAwait(false);
+                        stream = session.Stream;
+                        TransportName = "QUIC";
+                    }
+                    catch (Exception quicEx)
+                    {
+                        throw new IOException(
+                            $"TCP 与 QUIC 均无法连接主站（TCP：{tcpEx.Message}；QUIC：{quicEx.Message}）", tcpEx);
+                    }
+                }
             }
-            catch
+            else
             {
-                // 忽略。
+                client = new TcpClient();
+                await client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+                stream = client.GetStream();
+                TransportName = "TCP";
             }
 
-            channel = new FrameChannel(client.GetStream());
+            if (client is not null)
+            {
+                client.NoDelay = true;
+                try
+                {
+                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                }
+                catch
+                {
+                    // 忽略。
+                }
+            }
+
+            channel = new FrameChannel(stream);
             await channel.SendAsync(new Envelope
             {
                 Type = MessageTypes.Hello,
@@ -131,7 +198,8 @@ public sealed class SlaveAgent : IAsyncDisposable
             }
 
             MasterName = string.IsNullOrWhiteSpace(message.MasterName) ? host : message.MasterName!;
-            _client = client;
+            _tcpClient = client;
+            _quicSession = session;
             _channel = channel;
             _cts = new CancellationTokenSource();
             IsConnected = true;
@@ -148,16 +216,33 @@ public sealed class SlaveAgent : IAsyncDisposable
                 await channel.DisposeAsync().ConfigureAwait(false);
             }
 
-            try
-            {
-                client.Close();
-            }
-            catch
-            {
-                // 忽略。
-            }
-
+            CloseTransport();
             throw;
+        }
+    }
+
+    /// <summary>当前使用的传输通道名称（TCP / QUIC）。</summary>
+    public string TransportName { get; private set; } = "TCP";
+
+    /// <summary>关闭当前底层传输（TCP socket 或 QUIC 会话）。</summary>
+    private void CloseTransport()
+    {
+        try
+        {
+            _tcpClient?.Close();
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        try
+        {
+            _quicSession?.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // 忽略。
         }
     }
 
@@ -205,14 +290,7 @@ public sealed class SlaveAgent : IAsyncDisposable
                 // 忽略。
             }
 
-            try
-            {
-                _client?.Close();
-            }
-            catch
-            {
-                // 忽略。
-            }
+            CloseTransport();
 
             Disconnected?.Invoke(reason);
         }
@@ -972,21 +1050,17 @@ public sealed class SlaveAgent : IAsyncDisposable
     private static async Task<(bool Success, string Output)> KillProcessesAsync(string pattern,
         CancellationToken cancellationToken)
     {
+        // 关键字可写进程名、可执行文件名（含/不含扩展名，如 Au 或 Au.exe）或完整路径，
+        // 同时匹配进程名与可执行文件路径，避免因写了 .exe 后缀而匹配不到任何进程。
+        var patternKeys = GetPatternKeys(pattern);
+
         List<Process> targets;
         try
         {
             targets = Process.GetProcesses()
-                .Where(p =>
-                {
-                    try
-                    {
-                        return p.ProcessName.Contains(pattern, StringComparison.OrdinalIgnoreCase);
-                    }
-                    catch
-                    {
-                        return false;
-                    }
-                })
+                .Where(p => p.Id != Environment.ProcessId)
+                .Where(p => GetProcessKeys(p).Any(key =>
+                    patternKeys.Any(keyword => key.Contains(keyword, StringComparison.OrdinalIgnoreCase))))
                 .ToList();
         }
         catch (Exception ex)
@@ -1061,6 +1135,56 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
 
         return (true, $"{text} 已全部结束。");
+    }
+
+    /// <summary>关键字的匹配形态：原样 + 去掉扩展名（如 "Au.exe" 额外生成 "Au"）。</summary>
+    private static List<string> GetPatternKeys(string pattern)
+    {
+        var keys = new List<string> { pattern };
+
+        var withoutExtension = Path.GetFileNameWithoutExtension(pattern);
+        if (!string.IsNullOrWhiteSpace(withoutExtension) &&
+            !string.Equals(withoutExtension, pattern, StringComparison.OrdinalIgnoreCase))
+        {
+            keys.Add(withoutExtension);
+        }
+
+        return keys;
+    }
+
+    /// <summary>单个进程的可匹配形态：进程名、可执行文件完整路径、文件名（含/不含扩展名）。</summary>
+    private static IEnumerable<string> GetProcessKeys(Process process)
+    {
+        var keys = new List<string>();
+
+        try
+        {
+            if (!string.IsNullOrEmpty(process.ProcessName))
+            {
+                keys.Add(process.ProcessName);
+            }
+        }
+        catch
+        {
+            // 进程已退出或无权限读取名称。
+        }
+
+        try
+        {
+            var path = process.MainModule?.FileName;
+            if (!string.IsNullOrEmpty(path))
+            {
+                keys.Add(path);
+                keys.Add(Path.GetFileName(path));
+                keys.Add(Path.GetFileNameWithoutExtension(path));
+            }
+        }
+        catch
+        {
+            // 无权限访问主模块（如系统进程）时忽略。
+        }
+
+        return keys;
     }
 
     /// <summary>
@@ -1168,11 +1292,14 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            var hint = ex is IOException or UnauthorizedAccessException
+                ? "（文件可能正被运行中的程序占用，或具有只读属性；可在主站分发配置中填写「分发前结束进程」关键字，或手动关闭相关程序/去掉只读属性后重试）"
+                : string.Empty;
             _log.Error($"清空目标目录失败：{ex.Message}");
             // 清空失败主站必然放弃分发：立即释放已建立的分发任务（临时 zip 与文件句柄）。
             CancelActiveJob();
             ReportStage(SlaveStage.Failed, 0, "清空目标目录失败，分发已放弃");
-            await SendScriptResultAsync("clearTarget", false, $"清空目标目录失败：{ex.Message}").ConfigureAwait(false);
+            await SendScriptResultAsync("clearTarget", false, $"清空目标目录失败：{ex.Message}{hint}").ConfigureAwait(false);
         }
     }
 
@@ -1218,17 +1345,61 @@ public sealed class SlaveAgent : IAsyncDisposable
         return null;
     }
 
-    /// <summary>删除目录下的全部内容（子目录与文件），保留目录本身，不影响其上级目录。</summary>
+    /// <summary>
+    /// 删除目录下的全部内容（子目录与文件），保留目录本身，不影响其上级目录。
+    /// 只读/隐藏/系统属性会令删除被拒绝（Access denied），删除前先重置为 Normal；
+    /// 文件被短暂占用（如杀毒软件扫描）时自动重试几次。
+    /// </summary>
     private static void ClearDirectoryContents(string target)
     {
-        foreach (var directory in Directory.EnumerateDirectories(target))
+        // 先删全部文件再删目录，避免 Directory.Delete(recursive) 在只读文件上直接中断。
+        foreach (var file in Directory.EnumerateFiles(target, "*", SearchOption.AllDirectories))
         {
-            Directory.Delete(directory, recursive: true);
+            RetryDelete(() =>
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+                File.Delete(file);
+            });
         }
 
-        foreach (var file in Directory.EnumerateFiles(target))
+        foreach (var directory in Directory.EnumerateDirectories(target))
         {
-            File.Delete(file);
+            RetryDelete(() =>
+            {
+                // 重试时目录可能已被上一次部分删除，跳过即可。
+                if (!Directory.Exists(directory))
+                {
+                    return;
+                }
+
+                try
+                {
+                    File.SetAttributes(directory, FileAttributes.Normal);
+                }
+                catch
+                {
+                    // 属性读取/设置失败不阻塞删除，保留原始异常。
+                }
+
+                Directory.Delete(directory, recursive: true);
+            });
+        }
+    }
+
+    /// <summary>删除操作失败（文件被短暂占用等）时稍候重试，仍失败则抛出最后一次的原始异常。</summary>
+    private static void RetryDelete(Action delete, int maxAttempts = 3)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                delete();
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < maxAttempts - 1)
+            {
+                Thread.Sleep(150);
+            }
         }
     }
 
@@ -1363,14 +1534,7 @@ public sealed class SlaveAgent : IAsyncDisposable
             // 忽略。
         }
 
-        try
-        {
-            _client?.Close();
-        }
-        catch
-        {
-            // 忽略。
-        }
+        CloseTransport();
     }
 
     public async ValueTask DisposeAsync()

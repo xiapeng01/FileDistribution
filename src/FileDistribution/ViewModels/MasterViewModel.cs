@@ -259,6 +259,7 @@ public sealed class MasterViewModel : ObservableObject
     private void OnSessionAdded(SlaveConnection session)
     {
         session.CommandFinished += OnCommandFinished;
+        session.DeployStageFinished += OnDeployStageFinished;
         UiDispatcher.Post(() =>
         {
             if (!Slaves.Contains(session))
@@ -274,6 +275,7 @@ public sealed class MasterViewModel : ObservableObject
     private void OnSessionRemoved(SlaveConnection session)
     {
         session.CommandFinished -= OnCommandFinished;
+        session.DeployStageFinished -= OnDeployStageFinished;
         UiDispatcher.Post(() =>
         {
             _pushedDefaultTargets.Remove(session.Id);
@@ -282,6 +284,21 @@ public sealed class MasterViewModel : ObservableObject
             OnPropertyChanged(nameof(SlaveCountText));
         });
     }
+
+    /// <summary>分发阶段（结束进程/前置脚本/清空目录/后置脚本）的从站执行结果写入日志面板。</summary>
+    private void OnDeployStageFinished(SlaveConnection session, string stageName, bool success, string output)
+        => UiDispatcher.Post(() =>
+        {
+            var text = string.IsNullOrWhiteSpace(output) ? "（无输出）" : output;
+            if (success)
+            {
+                _log.Info($"[{session.Name}] {stageName}：{text}");
+            }
+            else
+            {
+                _log.Error($"[{session.Name}] {stageName}失败：{text}");
+            }
+        });
 
     private void OnSessionNotified(SlaveConnection session)
         => UiDispatcher.Post(() => _ = ApplyDefaultTargetAsync(session));
@@ -875,7 +892,9 @@ public sealed class MasterViewModel : ObservableObject
                 return null;
             }
 
-            var version = FileVersionInfo.GetVersionInfo(consoleExe).ProductVersion;
+            var info = FileVersionInfo.GetVersionInfo(consoleExe);
+            // FileVersion 为纯版本号；ProductVersion 可能带 SDK 附加的 "+提交哈希"，解析不出时回退使用。
+            var version = info.FileVersion ?? info.ProductVersion;
             return Version.TryParse(version, out var parsed) ? parsed : null;
         }
         catch

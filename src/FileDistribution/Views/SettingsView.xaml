@@ -101,6 +101,15 @@
                                    TextWrapping="Wrap" />
                     </StackPanel>
 
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10"
+                                Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
+                        <CheckBox Content="开机自启动" Style="{StaticResource ThemeCheckBox}" IsChecked="{Binding AutoStartOnBoot}"
+                                  VerticalAlignment="Center" FontSize="13" />
+                        <TextBlock Text="开启后写入当前用户注册表 Run 键，系统登录时自动以从站身份启动本程序（启动后最小化到托盘）；保存设置后立即生效，取消勾选并保存即移除。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+
                     <Grid Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="130" />
@@ -112,7 +121,7 @@
                                      TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto"
                                      VerticalContentAlignment="Top"
                                      Text="{Binding ExtraMasterEndpoints, UpdateSourceTrigger=PropertyChanged}" />
-                            <TextBlock Text="每行一个主站地址，格式为 IP 或 IP:发现端口（如 192.168.1.10:5178）。默认会在本机所有可用网卡的广播地址上扫描。"
+                            <TextBlock Text="每行一个主站地址，格式为 IP 或 IP:连接端口（如 192.168.1.10:5177）。默认会在本机所有可用网卡的广播地址上扫描。"
                                        Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
                         </StackPanel>
                     </Grid>

@@ -28,6 +28,9 @@ public partial class App : Application
         _settings = _settingsService.Load();
         var dialogs = new DialogService();
 
+        // 开机自启动参数与注册表保持一致（exe 移动/改名后自动修正登记路径）。
+        Common.AutoStartHelper.Apply(_settings.AutoStartOnBoot);
+
         // 从站且开启“以管理员权限启动”但当前未提权时，自动以管理员权限重启（UAC 确认）。
         if (_settings.Role == RunRole.Slave && _settings.RunAsAdmin && !ElevationHelper.IsElevated)
         {
@@ -45,6 +48,12 @@ public partial class App : Application
         var window = new MainWindow { DataContext = _main };
         MainWindow = window;
         window.Show();
+
+        if (_settings.Role == RunRole.Slave)
+        {
+            // 从站启动后立即最小化到任务栏托盘图标区。
+            window.StartInTray();
+        }
 
         _ = _main.InitializeAsync();
     }

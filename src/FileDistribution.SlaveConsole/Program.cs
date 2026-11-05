@@ -11,8 +11,10 @@ namespace FileDistribution.SlaveConsole;
 
 /// <summary>
 /// 从站控制台版：完整从站功能，但不持久化参数。
-/// 启动后请求输入主站 IP；为空或不可达则自动扫描；仅一个主站自动连接，
-/// 多个主站倒计时 20 秒人工选择（超时连第一个）；断开后定时自动重连并打印提示。
+/// 不带参数：交互模式——输入接收目录与主站 IP；为空或不可达则自动扫描；
+/// 仅一个主站自动连接，多个主站倒计时 20 秒人工选择（超时连第一个）；断开后定时自动重连并打印提示。
+/// --auto：静默模式——跳过全部人工输入，自动连接扫描到的第一个主站；
+/// 接收目录以主站下发的为准，主站未下发时回退程序目录下的 tmp；被主站移出后自动重新扫描（适合计划任务/服务运行）。
 /// </summary>
 internal static class Program
 {
@@ -21,14 +23,18 @@ internal static class Program
     private const int ManualChoiceSeconds = 20;
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan ReScanDelayAfterKick = TimeSpan.FromSeconds(60);
 
     private static readonly object ConsoleLock = new();
     private static TaskCompletionSource<string> _disconnectSignal = CreateSignal();
     private static SlaveAgent? _activeAgent;
+    private static bool _autoStart;
 
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+
+        _autoStart = args.Any(arg => arg.Equals("--auto", StringComparison.OrdinalIgnoreCase));
 
         // 清理上次运行残留在 exe 目录 tmp 下的过期临时文件。
         TempPaths.CleanStale();
@@ -44,7 +50,12 @@ internal static class Program
 
         WriteBanner();
 
-        var targetDirectory = PromptTargetDirectory();
+        if (!_autoStart)
+        {
+            WriteUsage();
+        }
+
+        var targetDirectory = _autoStart ? string.Empty : PromptTargetDirectory();
         var clientName = Environment.MachineName;
         Console.WriteLine($"本机名称：{clientName}");
         Console.WriteLine();
@@ -95,6 +106,15 @@ internal static class Program
 
             if (_activeAgent is { WasKicked: true })
             {
+                if (_autoStart)
+                {
+                    // 静默模式无人值守：不等待人工确认，稍后自动重新扫描主站。
+                    Write($"已被主站移出分发列表，{ReScanDelayAfterKick.TotalSeconds:0} 秒后重新扫描主站…");
+                    await Task.Delay(ReScanDelayAfterKick).ConfigureAwait(false);
+                    lastBeacon = null;
+                    continue;
+                }
+
                 // 与图形界面的从站一致：被主站剔除后暂停自动重连，等待人工确认。
                 Write("已被主站移出分发列表，暂停自动重连。按回车重新进入主站选择流程（Ctrl+C 退出）…");
 
@@ -119,6 +139,15 @@ internal static class Program
         Console.WriteLine("  From Mica Apps");
         Console.WriteLine($"  Version {BuildInfo.Version}");
         Console.WriteLine("==============================================");
+        Console.WriteLine();
+    }
+
+    /// <summary>交互模式启动时的用法提示。</summary>
+    private static void WriteUsage()
+    {
+        Console.WriteLine("用法：FileDistribution.SlaveConsole [--auto]");
+        Console.WriteLine("  --auto  静默启动：跳过全部人工输入，自动连接扫描到的第一个主站；");
+        Console.WriteLine("          接收目录以主站下发的为准，主站未下发时使用程序目录下的 tmp。");
         Console.WriteLine();
     }
 
@@ -176,11 +205,17 @@ internal static class Program
     }
 
     /// <summary>
-    /// 主站选择流程：先请求输入 IP（为空或不可达则自动扫描）；
+    /// 主站选择流程：静默模式直接自动扫描连第一个；
+    /// 交互模式先请求输入 IP（为空或不可达则自动扫描），
     /// 扫描到 1 个自动连接，多个倒计时 20 秒人工选择，超时连第一个。
     /// </summary>
     private static async Task<MasterBeacon?> SelectMasterAsync(LogService log)
     {
+        if (_autoStart)
+        {
+            return await AutoPickFirstMasterAsync(log).ConfigureAwait(false);
+        }
+
         Console.Write("请输入主站 IP（IP 或 IP:TCP端口，直接回车自动扫描）：");
         var input = Console.ReadLine()?.Trim();
         Console.WriteLine();
@@ -197,6 +232,46 @@ internal static class Program
         }
 
         return await ScanAndPickAsync(log).ConfigureAwait(false);
+    }
+
+    /// <summary>静默模式主站选择：持续扫描，直接连接发现的第一个主站（无人工输入与倒计时）。</summary>
+    private static async Task<MasterBeacon?> AutoPickFirstMasterAsync(LogService log)
+    {
+        var known = new Dictionary<string, MasterBeacon>(StringComparer.OrdinalIgnoreCase);
+        await using var discovery = new SlaveDiscoveryService();
+
+        discovery.MastersChanged += masters =>
+        {
+            lock (known)
+            {
+                foreach (var master in masters)
+                {
+                    known[$"{master.Host}:{master.Port}"] = master;
+                }
+            }
+        };
+
+        discovery.Start(DefaultDiscoveryPort, (int)ScanInterval.TotalSeconds);
+
+        while (true)
+        {
+            Write($"正在扫描局域网主站（UDP {DefaultDiscoveryPort}，每 {ScanInterval.TotalSeconds:0} 秒一轮，广播无应答时自动网段单播兜底）…");
+            await Task.Delay(ScanInterval + TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+
+            MasterBeacon? first;
+            lock (known)
+            {
+                first = known.Values.OrderByDescending(m => m.LastSeen).FirstOrDefault();
+            }
+
+            if (first is null)
+            {
+                continue;
+            }
+
+            log.Success($"已发现主站：{first.Name}（{first.Host}:{first.Port}），自动连接。");
+            return first;
+        }
     }
 
     /// <summary>解析并探测手动输入的主站地址；不可达返回 null（由调用方转入扫描）。</summary>
@@ -268,35 +343,35 @@ internal static class Program
 
         while (true)
         {
-                Write($"正在扫描局域网主站（UDP {DefaultDiscoveryPort}，每 {ScanInterval.TotalSeconds:0} 秒一轮）…");
-                await Task.Delay(ScanInterval + TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            Write($"正在扫描局域网主站（UDP {DefaultDiscoveryPort}，每 {ScanInterval.TotalSeconds:0} 秒一轮）…");
+            await Task.Delay(ScanInterval + TimeSpan.FromSeconds(1)).ConfigureAwait(false);
 
-                List<MasterBeacon> snapshot;
-                lock (known)
-                {
-                    snapshot = known.Values
-                        .OrderByDescending(m => m.LastSeen)
-                        .ToList();
-                }
+            List<MasterBeacon> snapshot;
+            lock (known)
+            {
+                snapshot = known.Values
+                    .OrderByDescending(m => m.LastSeen)
+                    .ToList();
+            }
 
-                if (snapshot.Count == 0)
-                {
-                    continue;
-                }
+            if (snapshot.Count == 0)
+            {
+                continue;
+            }
 
-                if (snapshot.Count == 1)
-                {
-                    var only = snapshot[0];
-                    log.Success($"扫描到 1 个主站：{only.Name}（{only.Host}:{only.Port}），自动连接。");
-                    return only;
-                }
+            if (snapshot.Count == 1)
+            {
+                var only = snapshot[0];
+                log.Success($"扫描到 1 个主站：{only.Name}（{only.Host}:{only.Port}），自动连接。");
+                return only;
+            }
 
-                var picked = await PickWithCountdownAsync(snapshot).ConfigureAwait(false);
-                if (picked is not null)
-                {
-                    log.Success($"已选择主站：{picked.Name}（{picked.Host}:{picked.Port}）。");
-                    return picked;
-                }
+            var picked = await PickWithCountdownAsync(snapshot).ConfigureAwait(false);
+            if (picked is not null)
+            {
+                log.Success($"已选择主站：{picked.Name}（{picked.Host}:{picked.Port}）。");
+                return picked;
+            }
         }
     }
 
@@ -402,7 +477,7 @@ internal static class Program
 
         try
         {
-            await agent.ConnectAsync(beacon.Host, beacon.Port, clientName, targetDirectory).ConfigureAwait(false);
+            await agent.ConnectAsync(beacon, clientName, targetDirectory).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

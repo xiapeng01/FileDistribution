@@ -239,15 +239,15 @@
                                                      Fill="{Binding StageBrush}" />
 
                                             <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
-                                                <DockPanel LastChildFill="True">
-                                                    <Border DockPanel.Dock="Right" Background="#7C3AED" CornerRadius="4"
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
+                                                               VerticalAlignment="Center" />
+                                                    <Border Background="#7C3AED" CornerRadius="4"
                                                             Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center"
                                                             Visibility="{Binding IsConsoleClient, Converter={StaticResource BoolToVisibility}}">
                                                         <TextBlock Text="控制台" FontSize="10" Foreground="White" />
                                                     </Border>
-                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
-                                                               TextTrimming="CharacterEllipsis" />
-                                                </DockPanel>
+                                                </StackPanel>
                                                 <TextBlock Style="{StaticResource Caption}">
                                                     <Run Text="{Binding RemoteAddress, Mode=OneWay}" /><Run Text="  ·  v" /><Run Text="{Binding AppVersion, Mode=OneWay}" />
                                                 </TextBlock>

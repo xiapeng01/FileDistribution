@@ -8,9 +8,24 @@ namespace FileDistribution.Core;
 /// </summary>
 public static class BuildInfo
 {
-    public static string Version { get; } =
+    public static string Version { get; } = Normalize(
         Assembly.GetEntryAssembly()
             ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-            ?.InformationalVersion
-        ?? "1.0.0";
+            ?.InformationalVersion);
+
+    /// <summary>
+    /// .NET SDK 在 git 仓库内编译时会自动给 InformationalVersion 末尾附加 "+提交哈希"
+    /// （如 1.0.9799.43200+cbc8bd3...），导致 Version.TryParse 失败、主从站版本比较失真。
+    /// 这里去掉哈希后缀，只保留纯版本号。
+    /// </summary>
+    private static string Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return "1.0.0";
+        }
+
+        var plus = raw.IndexOf('+');
+        return plus >= 0 ? raw[..plus] : raw;
+    }
 }

@@ -32,6 +32,7 @@ public sealed class AppSettings : ObservableObject
     private string _killProcessPattern = string.Empty;
     private bool _runAsAdmin;
     private bool _clearTargetBeforeDeploy;
+    private bool _autoStartOnBoot;
     private List<CommandScriptSetting> _commandScripts = new();
 
     public RunRole Role
@@ -159,6 +160,13 @@ public sealed class AppSettings : ObservableObject
         set => SetProperty(ref _clearTargetBeforeDeploy, value);
     }
 
+    /// <summary>从站（GUI）：开机自启动。变化时自动写入/移除当前用户注册表 Run 键。</summary>
+    public bool AutoStartOnBoot
+    {
+        get => _autoStartOnBoot;
+        set => SetProperty(ref _autoStartOnBoot, value);
+    }
+
     [JsonIgnore]
     public string RoleText => Role == RunRole.Master ? "主站" : "从站";
 
@@ -182,6 +190,7 @@ public sealed class AppSettings : ObservableObject
         KillProcessPattern = KillProcessPattern,
         RunAsAdmin = RunAsAdmin,
         ClearTargetBeforeDeploy = ClearTargetBeforeDeploy,
+        AutoStartOnBoot = AutoStartOnBoot,
         CommandScripts = CommandScripts.Select(s => s.Clone()).ToList()
     };
 
@@ -205,6 +214,7 @@ public sealed class AppSettings : ObservableObject
         KillProcessPattern = other.KillProcessPattern;
         RunAsAdmin = other.RunAsAdmin;
         ClearTargetBeforeDeploy = other.ClearTargetBeforeDeploy;
+        AutoStartOnBoot = other.AutoStartOnBoot;
         CommandScripts = other.CommandScripts.Select(s => s.Clone()).ToList();
         OnPropertyChanged(nameof(RoleText));
     }

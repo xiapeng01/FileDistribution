@@ -32,7 +32,7 @@ public enum SlaveStage
 /// <summary>主站侧的一个从站会话，同时作为界面绑定模型。</summary>
 public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
 {
-    private readonly TcpClient _client;
+    private readonly Action _abortTransport;
     private readonly FrameChannel _channel;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _deployLock = new(1, 1);
@@ -49,16 +49,16 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     private string _remoteTargetDirectory = string.Empty;
     private bool _needsTarget;
 
-    public SlaveConnection(TcpClient client, FrameChannel channel, Envelope hello)
+    public SlaveConnection(FrameChannel channel, Envelope hello, string remoteAddress, Action abortTransport)
     {
-        _client = client;
+        _abortTransport = abortTransport;
         _channel = channel;
         Id = string.IsNullOrWhiteSpace(hello.ClientId) ? Guid.NewGuid().ToString("N") : hello.ClientId!;
         Name = string.IsNullOrWhiteSpace(hello.ClientName) ? hello.MachineName ?? "未知从站" : hello.ClientName!;
         MachineName = hello.MachineName ?? string.Empty;
         AppVersion = hello.AppVersion ?? string.Empty;
         ClientType = string.IsNullOrWhiteSpace(hello.ClientType) ? "gui" : hello.ClientType!;
-        RemoteAddress = client.Client.RemoteEndPoint?.ToString() ?? "未知";
+        RemoteAddress = remoteAddress;
         ConnectedAt = DateTime.Now;
     }
 
@@ -596,6 +596,9 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     /// <summary>一发即忘脚本执行完成后触发（参数：从站、是否成功、输出）。</summary>
     public event Action<SlaveConnection, bool, string>? CommandFinished;
 
+    /// <summary>分发阶段（结束进程/前置脚本/清空目录/后置脚本）结果回报（参数：从站、阶段名、是否成功、输出）。</summary>
+    public event Action<SlaveConnection, string, bool, string>? DeployStageFinished;
+
     /// <summary>
     /// 下发一条 CMD 脚本到该从站，一发即忘：不等待执行结果，结果经 CommandFinished 事件回报。
     /// </summary>
@@ -791,9 +794,17 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
             _ => "前置脚本"
         };
 
+        var output = string.IsNullOrWhiteSpace(message.Message) ? string.Empty : message.Message!;
+
         if (message.Success)
         {
             Detail = $"{stageName}执行成功";
+        }
+
+        // 分发阶段结果回报给宿主（主站界面据此写日志）；CMD 批量脚本走 CommandFinished 通道。
+        if (stage != "cmd")
+        {
+            DeployStageFinished?.Invoke(this, stageName, message.Success, output);
         }
 
         if (_scriptResultSources.TryRemove(stage, out var source))
@@ -803,7 +814,6 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         else if (stage == "cmd")
         {
             // 一发即忘的批量脚本：没有等待器，直接把结果广播出去。
-            var output = string.IsNullOrWhiteSpace(message.Message) ? "（无输出）" : message.Message!;
             CommandFinished?.Invoke(this, message.Success, output);
         }
     }
@@ -898,12 +908,12 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     /// <summary>最近一次收到该从站任何帧（含 Pong）的时间（UTC）。</summary>
     public DateTime LastActivityUtc => new(Volatile.Read(ref _lastActivityTicks), DateTimeKind.Utc);
 
-    /// <summary>立即关闭底层 socket，用于剔除从站。</summary>
+    /// <summary>立即关闭底层传输，用于剔除从站。</summary>
     internal void Abort()
     {
         try
         {
-            _client.Close();
+            _abortTransport();
         }
         catch
         {
@@ -925,7 +935,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         await _channel.DisposeAsync().ConfigureAwait(false);
         try
         {
-            _client.Close();
+            _abortTransport();
         }
         catch
         {

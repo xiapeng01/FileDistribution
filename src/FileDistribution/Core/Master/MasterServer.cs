@@ -1,18 +1,22 @@
+using System.IO;
 using System.Net;
+using System.Net.Quic;
 using System.Net.Sockets;
 using FileDistribution.Core.Discovery;
 using FileDistribution.Core.Protocol;
+using FileDistribution.Core.Transport;
 using FileDistribution.Services;
 
 namespace FileDistribution.Core.Master;
 
-/// <summary>主站：监听 TCP 连接、应答 UDP 发现、维护会话并发送心跳。</summary>
+/// <summary>主站：监听 TCP 连接、应答 UDP 发现、维护会话并发送心跳。TCP 不可达时从站可经 QUIC（UDP）连接。</summary>
 public sealed class MasterServer : IAsyncDisposable
 {
     private readonly object _sync = new();
     private readonly List<SlaveConnection> _sessions = new();
     private readonly LogService _log;
     private TcpListener? _listener;
+    private QuicListener? _quicListener;
     private CancellationTokenSource? _cts;
     private MasterBeaconResponder? _beacon;
     private Task? _acceptTask;
@@ -32,6 +36,12 @@ public sealed class MasterServer : IAsyncDisposable
     public bool IsRunning => _listener is not null;
 
     public string? DiscoveryError { get; private set; }
+
+    /// <summary>QUIC（UDP）备用通道是否已启用。</summary>
+    public bool QuicEnabled => _quicListener is not null;
+
+    /// <summary>QUIC 证书指纹（经发现应答下发给从站做固定校验）。</summary>
+    public string? QuicThumbprint { get; private set; }
 
     public event Action<SlaveConnection>? SessionAdded;
 
@@ -59,11 +69,11 @@ public sealed class MasterServer : IAsyncDisposable
         }
     }
 
-    public Task StartAsync(int tcpPort, int discoveryPort)
+    public async Task StartAsync(int tcpPort, int discoveryPort)
     {
         if (IsRunning)
         {
-            return Task.CompletedTask;
+            return;
         }
 
         var listener = new TcpListener(IPAddress.Any, tcpPort);
@@ -81,6 +91,29 @@ public sealed class MasterServer : IAsyncDisposable
         Port = tcpPort;
         _cts = new CancellationTokenSource();
 
+        // QUIC（UDP）备用通道：与 TCP 同端口号，协议不同互不冲突。
+        // 启用后从站 TCP 连接失败时自动改走 QUIC。
+        try
+        {
+            if (QuicTransport.IsSupported)
+            {
+                var certificate = QuicTransport.GetOrCreateServerCertificate();
+                QuicThumbprint = certificate.Thumbprint;
+                _quicListener = await QuicTransport.StartServerAsync(
+                    tcpPort, certificate, HandleTransportStreamAsync, _cts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                _log.Info("本机不支持 QUIC（缺少 MsQuic），备用传输通道未启用，仅使用 TCP。");
+            }
+        }
+        catch (Exception ex)
+        {
+            QuicThumbprint = null;
+            _quicListener = null;
+            _log.Warn($"QUIC（UDP {tcpPort}）备用通道监听失败，仅使用 TCP：{ex.Message}");
+        }
+
         _beacon = new MasterBeaconResponder();
         try
         {
@@ -91,7 +124,9 @@ public sealed class MasterServer : IAsyncDisposable
                 Port = Port,
                 MachineName = Environment.MachineName,
                 Version = typeof(MasterServer).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
-                SlaveCount = SessionCount
+                SlaveCount = SessionCount,
+                QuicPort = QuicEnabled ? Port : 0,
+                QuicThumbprint = QuicEnabled ? QuicThumbprint : null
             }, _cts.Token);
             DiscoveryError = null;
         }
@@ -103,7 +138,6 @@ public sealed class MasterServer : IAsyncDisposable
 
         _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
         _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(_cts.Token));
-        return Task.CompletedTask;
     }
 
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
@@ -134,15 +168,12 @@ public sealed class MasterServer : IAsyncDisposable
                 continue;
             }
 
-            _ = Task.Run(() => HandleClientAsync(client, cancellationToken), CancellationToken.None);
+            _ = Task.Run(() => HandleTcpClientAsync(client, cancellationToken), CancellationToken.None);
         }
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken cancellationToken)
+    private Task HandleTcpClientAsync(TcpClient client, CancellationToken cancellationToken)
     {
-        var channel = new FrameChannel(client.GetStream());
-        SlaveConnection? connection = null;
-
         try
         {
             client.NoDelay = true;
@@ -154,7 +185,54 @@ public sealed class MasterServer : IAsyncDisposable
             {
                 // 部分平台不支持，忽略。
             }
+        }
+        catch
+        {
+            // 忽略。
+        }
 
+        return HandleChannelAsync(
+            new FrameChannel(client.GetStream()),
+            client.Client.RemoteEndPoint?.ToString() ?? "未知",
+            abortTransport: () =>
+            {
+                try
+                {
+                    client.Close();
+                }
+                catch
+                {
+                    // 忽略。
+                }
+            },
+            cancellationToken);
+    }
+
+    /// <summary>QUIC（UDP）入站流与 TCP 走同一条会话处理路径。</summary>
+    private Task HandleTransportStreamAsync(Stream stream, string remote, CancellationToken cancellationToken)
+        => HandleChannelAsync(
+            new FrameChannel(stream),
+            remote,
+            abortTransport: () =>
+            {
+                try
+                {
+                    stream.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(1));
+                }
+                catch
+                {
+                    // 忽略。
+                }
+            },
+            cancellationToken);
+
+    private async Task HandleChannelAsync(FrameChannel channel, string remote, Action abortTransport,
+        CancellationToken cancellationToken)
+    {
+        SlaveConnection? connection = null;
+
+        try
+        {
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             handshake.CancelAfter(TimeSpan.FromSeconds(15));
 
@@ -176,7 +254,7 @@ public sealed class MasterServer : IAsyncDisposable
                 return;
             }
 
-            connection = new SlaveConnection(client, channel, hello);
+            connection = new SlaveConnection(channel, hello, remote, abortTransport);
 
             SlaveConnection? duplicate = null;
             lock (_sync)
@@ -266,7 +344,7 @@ public sealed class MasterServer : IAsyncDisposable
                 await channel.DisposeAsync().ConfigureAwait(false);
                 try
                 {
-                    client.Close();
+                    abortTransport();
                 }
                 catch
                 {
@@ -374,6 +452,21 @@ public sealed class MasterServer : IAsyncDisposable
         }
 
         _listener = null;
+
+        try
+        {
+            if (_quicListener is not null)
+            {
+                await _quicListener.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        _quicListener = null;
+        QuicThumbprint = null;
         _beacon?.Stop();
         _beacon = null;
 

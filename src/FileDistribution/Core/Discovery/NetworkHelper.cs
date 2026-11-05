@@ -6,6 +6,66 @@ namespace FileDistribution.Core.Discovery;
 
 public static class NetworkHelper
 {
+    /// <summary>
+    /// 枚举本机各网卡所在子网的全部 IPv4 主机地址（排除本机自身），用于广播被禁时的网段单播探测。
+    /// 大于 /24 的子网只扫本机所在的 /24，避免超大子网（如 10.0.0.0/8）产生海量探测包。
+    /// </summary>
+    public static IReadOnlyList<IPAddress> GetSubnetProbeAddresses()
+    {
+        var results = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up ||
+                    adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                {
+                    continue;
+                }
+
+                foreach (var unicast in adapter.GetIPProperties().UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork ||
+                        IPAddress.IsLoopback(unicast.Address))
+                    {
+                        continue;
+                    }
+
+                    var address = unicast.Address.GetAddressBytes();
+                    var prefix = unicast.PrefixLength is >= 16 and <= 32 ? unicast.PrefixLength : 24;
+
+                    var hostBits = 32 - Math.Max(prefix, 24);
+                    var count = 1 << hostBits;
+                    var hostMask = (byte)(hostBits == 0 ? 0 : 0xFF >> (8 - hostBits));
+
+                    var baseAddress = (byte[])address.Clone();
+                    baseAddress[3] &= (byte)~hostMask;
+
+                    for (var offset = 0; offset < count; offset++)
+                    {
+                        var candidate = (byte[])baseAddress.Clone();
+                        candidate[3] |= (byte)offset;
+
+                        var ip = new IPAddress(candidate);
+                        if (ip.Equals(unicast.Address))
+                        {
+                            continue;
+                        }
+
+                        results.Add(ip.ToString());
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 网卡信息不可用时跳过网段扫描。
+        }
+
+        return results.Select(s => IPAddress.Parse(s)).ToList();
+    }
+
     /// <summary>枚举本机各网卡对应的 IPv4 广播地址，并附带全局广播与回环地址（便于本机联调）。</summary>
     public static IReadOnlyList<IPAddress> GetBroadcastAddresses()
     {
