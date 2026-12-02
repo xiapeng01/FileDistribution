@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using System.Windows;
 using FileDistribution.Common;
 using FileDistribution.Core;
@@ -19,9 +21,13 @@ public sealed class MasterViewModel : ObservableObject
     private readonly LogService _log;
     private readonly IDialogService _dialogs;
     private readonly HashSet<string> _pushedDefaultTargets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SingleFileRequest> _lastFileRequests = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _lastJobIsSingleFile = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _scriptsSaveCts;
     private MasterServer? _server;
     private DeployPackage? _lastPackage;
+    private string? _lastSingleFilePath;
+    private ScriptTargetOption? _selectedFileTarget;
     private bool _isRunning;
     private bool _isPackaging;
     private ScriptTargetOption? _selectedScriptTarget;
@@ -63,6 +69,10 @@ public sealed class MasterViewModel : ObservableObject
         RemoveScriptCommand = new RelayCommand(RemoveScript);
         SendScriptCommand = new AsyncRelayCommand(SendScriptAsync);
         RunBatchCommand = new AsyncRelayCommand(RunBatchAsync);
+        SendSingleFileCommand = new AsyncRelayCommand(SendSingleFileAsync);
+        BrowseSingleFileTargetCommand = new RelayCommand(BrowseSingleFileTarget);
+        ForceUpgradeAllCommand = new AsyncRelayCommand(ForceUpgradeAllAsync);
+        FileTransferCommand = new RelayCommand(OpenFileTransfer);
 
         Slaves.CollectionChanged += (_, _) =>
         {
@@ -70,9 +80,11 @@ public sealed class MasterViewModel : ObservableObject
             OnPropertyChanged(nameof(HasSlaves));
             OnPropertyChanged(nameof(ShowEmptyHint));
             RefreshScriptTargets();
+            RefreshFileTargets();
         };
 
         RefreshScriptTargets();
+        RefreshFileTargets();
         LoadScriptsFromSettings();
 
         CommandScripts.CollectionChanged += (_, _) =>
@@ -93,6 +105,12 @@ public sealed class MasterViewModel : ObservableObject
 
     public AsyncRelayCommand UpgradeSlaveCommand { get; }
 
+    /// <summary>忽略版本号，把所有已连接从站强制更新到主站版本。</summary>
+    public AsyncRelayCommand ForceUpgradeAllCommand { get; }
+
+    /// <summary>打开指定从站的双向文件传输窗口。</summary>
+    public RelayCommand FileTransferCommand { get; }
+
     public RelayCommand BrowseSourceCommand { get; }
 
     public RelayCommand OpenSourceFolderCommand { get; }
@@ -107,9 +125,22 @@ public sealed class MasterViewModel : ObservableObject
 
     public AsyncRelayCommand RunBatchCommand { get; }
 
+    /// <summary>选择单文件传送目标：所有已连接从站或指定从站。</summary>
+    public AsyncRelayCommand SendSingleFileCommand { get; }
+
+    public RelayCommand BrowseSingleFileTargetCommand { get; }
+
     public ObservableCollection<ScriptItem> CommandScripts { get; } = new();
 
     public ObservableCollection<ScriptTargetOption> ScriptTargets { get; } = new();
+
+    public ObservableCollection<ScriptTargetOption> FileTargets { get; } = new();
+
+    public ScriptTargetOption? SelectedFileTarget
+    {
+        get => _selectedFileTarget;
+        set => SetProperty(ref _selectedFileTarget, value);
+    }
 
     public ScriptTargetOption? SelectedScriptTarget
     {
@@ -253,6 +284,7 @@ public sealed class MasterViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(SourceDirectory));
         OnPropertyChanged(nameof(HasSourceDirectory));
+        OnPropertyChanged(nameof(SingleFileTargetDirectory));
         OnPropertyChanged(nameof(ListenText));
     }
 
@@ -279,6 +311,8 @@ public sealed class MasterViewModel : ObservableObject
         UiDispatcher.Post(() =>
         {
             _pushedDefaultTargets.Remove(session.Id);
+            _lastFileRequests.TryRemove(session.Id, out _);
+            _lastJobIsSingleFile.TryRemove(session.Id, out _);
             Slaves.Remove(session);
             OnPropertyChanged(nameof(SlaveCount));
             OnPropertyChanged(nameof(SlaveCountText));
@@ -372,9 +406,27 @@ public sealed class MasterViewModel : ObservableObject
         }
     }
 
+    /// <summary>单文件传送的目标目录；留空时使用从站自己的接收目录。</summary>
+    public string SingleFileTargetDirectory
+    {
+        get => _settings.SingleFileTargetDirectory;
+        set
+        {
+            if (string.Equals(_settings.SingleFileTargetDirectory, value, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _settings.SingleFileTargetDirectory = value;
+            OnPropertyChanged();
+            _settingsService.Save(_settings);
+        }
+    }
+
     /// <summary>向单个从站分发（含前置/后置脚本联动）。</summary>
     private async Task DeployToSlaveAsync(SlaveConnection session, DeployPackage package)
     {
+        _lastJobIsSingleFile[session.Id] = false;
         await session.DeployAsync(
             package,
             _settings.KillProcessPattern,
@@ -692,6 +744,164 @@ public sealed class MasterViewModel : ObservableObject
                                ?? ScriptTargets[0];
     }
 
+    /// <summary>把单文件传送目标下拉框与当前在线从站保持同步。</summary>
+    private void RefreshFileTargets()
+    {
+        var previous = SelectedFileTarget?.Slave;
+
+        FileTargets.Clear();
+        FileTargets.Add(new ScriptTargetOption("所有已连接从站", null));
+        foreach (var slave in Slaves)
+        {
+            FileTargets.Add(new ScriptTargetOption(slave.Name, slave));
+        }
+
+        SelectedFileTarget = FileTargets.FirstOrDefault(t => t.Slave is not null && t.Slave == previous)
+                             ?? FileTargets[0];
+    }
+
+    private void BrowseSingleFileTarget()
+    {
+        var folder = _dialogs.PickFolder(_settings.SingleFileTargetDirectory);
+        if (folder is null)
+        {
+            return;
+        }
+
+        SingleFileTargetDirectory = folder;
+        _log.Info($"单文件传送目标目录已设置为：{folder}");
+    }
+
+    /// <summary>
+    /// 选择一个本地文件并发送到指定从站或所有在线从站：仅传输文件本身，
+    /// 不打包、不清空目录，也不执行任何前置/后置脚本或进程操作。
+    /// </summary>
+    private async Task SendSingleFileAsync()
+    {
+        if (!IsRunning || _server is null)
+        {
+            _dialogs.ShowError("主站未运行", "请先到设置中确认主站已启动。");
+            return;
+        }
+
+        var initialDirectory = string.IsNullOrWhiteSpace(_lastSingleFilePath)
+            ? null
+            : Path.GetDirectoryName(_lastSingleFilePath);
+        var path = _dialogs.PickFile(initialDirectory);
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        var targetDirectory = _settings.SingleFileTargetDirectory;
+        string? resolvedTarget = null;
+        if (!string.IsNullOrWhiteSpace(targetDirectory))
+        {
+            var error = DirectoryInstaller.ValidateTargetDirectory(targetDirectory);
+            if (error is not null)
+            {
+                _dialogs.ShowError("目标目录无效", error);
+                return;
+            }
+
+            resolvedTarget = PathHelper.NormalizeDirectory(targetDirectory);
+        }
+
+        var request = await TryCreateSingleFileRequestAsync(path, resolvedTarget).ConfigureAwait(true);
+        if (request is null)
+        {
+            return;
+        }
+
+        _lastSingleFilePath = request.SourcePath;
+
+        List<SlaveConnection> targets;
+        if (SelectedFileTarget?.Slave is null)
+        {
+            targets = Slaves.Where(s => s.CanAcceptJob).ToList();
+        }
+        else
+        {
+            var selected = SelectedFileTarget.Slave;
+            if (!selected.CanAcceptJob)
+            {
+                _dialogs.ShowInfo("无法传送", "该从站正在执行任务或已断开连接。");
+                return;
+            }
+
+            targets = new List<SlaveConnection> { selected };
+        }
+
+        if (targets.Count == 0)
+        {
+            _dialogs.ShowInfo("没有可用的从站", "没有在线且空闲的从站，请等待从站连接或任务结束后再试。");
+            return;
+        }
+
+        var targetText = resolvedTarget ?? "从站接收目录";
+        StatusMessage = $"正在传送单文件 {request.FileName} 到 {targets.Count} 个从站…";
+        _log.Info($"开始传送单文件 {request.FileName}（{DeployPackage.FormatSize(request.TotalBytes)}）到 " +
+                  $"{targets.Count} 个从站，目标目录：{targetText}");
+
+        await Task.WhenAll(targets.Select(s => SendSingleFileToSlaveAsync(s, request))).ConfigureAwait(true);
+
+        var completed = targets.Count(s => s.Stage == SlaveStage.Completed);
+        var failed = targets.Count(s => s.Stage == SlaveStage.Failed);
+        StatusMessage = failed == 0
+            ? $"单文件传送完成：{completed}/{targets.Count} 个从站成功"
+            : $"单文件传送结束：成功 {completed} 个，失败 {failed} 个";
+
+        if (failed == 0)
+        {
+            _log.Success(StatusMessage);
+        }
+        else
+        {
+            _log.Warn(StatusMessage);
+        }
+    }
+
+    private async Task SendSingleFileToSlaveAsync(SlaveConnection session, SingleFileRequest request)
+    {
+        // 记住每个从站最近一次任务类型与请求，供列表上的“重试”复用。
+        _lastFileRequests[session.Id] = request;
+        _lastJobIsSingleFile[session.Id] = true;
+        await session.SendSingleFileAsync(request).ConfigureAwait(true);
+    }
+
+    /// <summary>校验并读取本地文件，生成带 SHA256 的单文件请求；失败返回 null。</summary>
+    private async Task<SingleFileRequest?> TryCreateSingleFileRequestAsync(string path, string? targetDirectory,
+        string? jobId = null)
+    {
+        if (!File.Exists(path))
+        {
+            _dialogs.ShowError("文件无效", $"文件不存在或不是有效文件：{path}");
+            return null;
+        }
+
+        long totalBytes;
+        string sha256;
+        try
+        {
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            totalBytes = stream.Length;
+            var hash = await SHA256.HashDataAsync(stream).ConfigureAwait(true);
+            sha256 = Convert.ToHexString(hash).ToLowerInvariant();
+        }
+        catch (Exception ex)
+        {
+            _dialogs.ShowError("文件不可读", ex.Message);
+            return null;
+        }
+
+        return new SingleFileRequest(Path.GetFullPath(path), Path.GetFileName(path), targetDirectory, totalBytes,
+            sha256)
+        {
+            JobId = jobId ?? Guid.NewGuid().ToString("N")
+        };
+    }
+
     /// <summary>启动时从配置载入 CMD 脚本列表。</summary>
     private void LoadScriptsFromSettings()
     {
@@ -845,6 +1055,163 @@ public sealed class MasterViewModel : ObservableObject
         {
             IsPackaging = false;
         }
+    }
+
+    /// <summary>
+    /// 忽略版本号，把所有已连接从站强制更新到主站当前版本：
+    /// GUI 从站使用主站程序目录，控制台从站使用主站目录下 Console\ 的版本。
+    /// </summary>
+    private async Task ForceUpgradeAllAsync()
+    {
+        if (!IsRunning || _server is null)
+        {
+            _dialogs.ShowError("主站未运行", "请先启动主站再执行强制更新。");
+            return;
+        }
+
+        var targets = Slaves.ToList();
+        if (targets.Count == 0)
+        {
+            _dialogs.ShowInfo("没有可更新的从站", "当前没有已连接的从站。");
+            return;
+        }
+
+        var busy = targets.Where(s => !s.CanAcceptJob).ToList();
+        var ready = targets.Where(s => s.CanAcceptJob).ToList();
+        if (ready.Count == 0)
+        {
+            _dialogs.ShowInfo("无法更新", "所有从站都在执行任务，请稍后再试。");
+            return;
+        }
+
+        if (busy.Count > 0)
+        {
+            _log.Warn($"以下从站正在执行任务，本次强制更新将跳过：{string.Join("、", busy.Select(s => s.Name))}");
+        }
+
+        SlaveConnection.ConsoleTargetVersion = DetectConsolePackageVersion();
+        var consoleVersionText = SlaveConnection.ConsoleTargetVersion?.ToString() ?? "无";
+        var consoleAppDir = Path.Combine(AppContext.BaseDirectory, "Console");
+        var consoleAvailable = SlaveConnection.ConsoleTargetVersion is not null && Directory.Exists(consoleAppDir);
+
+        var guiTargets = ready.Where(s => !s.IsConsoleClient).ToList();
+        var consoleTargets = ready.Where(s => s.IsConsoleClient).ToList();
+        if (consoleTargets.Count > 0 && !consoleAvailable)
+        {
+            _log.Warn("主站目录下没有可用的控制台从站升级包（Console\\FileDistribution.SlaveConsole.exe），本次跳过控制台从站。");
+            consoleTargets.Clear();
+        }
+
+        if (guiTargets.Count == 0 && consoleTargets.Count == 0)
+        {
+            _dialogs.ShowInfo("没有可更新的从站", "没有可用的从站升级源，无法执行强制更新。");
+            return;
+        }
+
+        var versionText = consoleTargets.Count > 0
+            ? $"GUI {BuildInfo.Version} / 控制台 {consoleVersionText}"
+            : BuildInfo.Version;
+        var count = guiTargets.Count + consoleTargets.Count;
+
+        if (!_dialogs.Confirm("强制更新全部从站",
+                $"将忽略版本号，把 {count} 个已连接从站强制更新到主站版本（{versionText}），从站会自行重启。是否继续？"))
+        {
+            return;
+        }
+
+        var packageDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "FileDistribution", "packages");
+        var progress = new Progress<string>(text => StatusMessage = text);
+
+        IsPackaging = true;
+        try
+        {
+            DeployPackage? guiPackage = null;
+            DeployPackage? consolePackage = null;
+
+            if (guiTargets.Count > 0)
+            {
+                StatusMessage = $"正在打包主站程序（{BuildInfo.Version}）…";
+                _log.Info($"开始打包主站程序目录用于强制更新：{AppContext.BaseDirectory}");
+                guiPackage = await PackageBuilder.BuildAsync(
+                        AppContext.BaseDirectory, packageDirectory, progress, CancellationToken.None,
+                        CreateUpgradeFilter(AppContext.BaseDirectory, excludeConsoleDirs: true), "upgrade")
+                    .ConfigureAwait(true);
+                _log.Info($"GUI 升级包已生成：{guiPackage.FileName}（{guiPackage.SizeText}）");
+            }
+
+            if (consoleTargets.Count > 0)
+            {
+                StatusMessage = $"正在打包控制台从站（{consoleVersionText}）…";
+                _log.Info($"开始打包控制台从站目录用于强制更新：{consoleAppDir}");
+                consolePackage = await PackageBuilder.BuildAsync(
+                        consoleAppDir, packageDirectory, progress, CancellationToken.None,
+                        CreateUpgradeFilter(consoleAppDir, excludeConsoleDirs: false), "upgrade")
+                    .ConfigureAwait(true);
+                _log.Info($"控制台升级包已生成：{consolePackage.FileName}（{consolePackage.SizeText}）");
+            }
+
+            StatusMessage = $"正在向 {count} 个从站强制下发主站版本…";
+
+            var sends = new List<Task<bool>>();
+            if (guiPackage is not null)
+            {
+                sends.AddRange(guiTargets.Select(s => SendForcedUpgradeAsync(s, guiPackage)));
+            }
+
+            if (consolePackage is not null)
+            {
+                sends.AddRange(consoleTargets.Select(s => SendForcedUpgradeAsync(s, consolePackage)));
+            }
+
+            var results = await Task.WhenAll(sends).ConfigureAwait(true);
+            var completed = results.Count(ok => ok);
+            var failed = results.Length - completed;
+            StatusMessage = failed == 0
+                ? $"强制更新完成：{completed} 个从站已下发升级包，等待重启上线"
+                : $"强制更新结束：成功 {completed} 个，失败 {failed} 个";
+
+            if (failed == 0)
+            {
+                _log.Success(StatusMessage);
+            }
+            else
+            {
+                _log.Warn(StatusMessage);
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"强制更新失败：{ex.Message}";
+            _log.Error($"强制更新失败：{ex.Message}");
+            _dialogs.ShowError("强制更新失败", ex.Message);
+        }
+        finally
+        {
+            IsPackaging = false;
+        }
+    }
+
+    private async Task<bool> SendForcedUpgradeAsync(SlaveConnection slave, DeployPackage package)
+    {
+        _log.Info($"正在向 {slave.Name}（当前版本 {slave.AppVersion}）强制下发主站版本…");
+        await slave.SendUpgradeAsync(package).ConfigureAwait(true);
+
+        // 升级成功后从站会自行退出，连接可能已经断开，按“已完成/已断开且无错误”视为成功。
+        var ok = string.IsNullOrEmpty(slave.ErrorMessage) &&
+                 slave.Stage is (SlaveStage.Completed or SlaveStage.Offline);
+
+        if (ok)
+        {
+            _log.Success($"已向 {slave.Name} 强制下发升级包，等待其重启上线。");
+        }
+        else
+        {
+            _log.Error($"向 {slave.Name} 强制下发升级包失败：{slave.ErrorMessage ?? slave.Detail}");
+        }
+
+        return ok;
     }
 
     /// <summary>升级包文件过滤：排除参数文件与临时目录；打包主站目录时再排除控制台从站部署目录（Console），
@@ -1072,15 +1439,55 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        if (_lastPackage is null || !File.Exists(_lastPackage.ZipPath))
-        {
-            _dialogs.ShowError("没有可重试的分发包", "请先执行一次分发，生成压缩包后才能重试。");
-            return;
-        }
-
         if (!session.CanAcceptJob)
         {
             _dialogs.ShowInfo("无法重试", "该从站正在执行任务或已断开连接。");
+            return;
+        }
+
+        // 该从站最近一次是单文件传送时，重试只重发这个文件，不走打包与前后置脚本。
+        if (_lastJobIsSingleFile.TryGetValue(session.Id, out var lastWasFile) && lastWasFile &&
+            _lastFileRequests.TryGetValue(session.Id, out var fileRequest))
+        {
+            if (!File.Exists(fileRequest.SourcePath))
+            {
+                _dialogs.ShowError("源文件不存在", $"单文件源文件已不存在：{fileRequest.SourcePath}");
+                return;
+            }
+
+            // 重新读取源文件：内容未变化时沿用原 JobId 和从站已收分片，内容变化则换新 JobId 从头传。
+            var refreshed = await TryCreateSingleFileRequestAsync(
+                fileRequest.SourcePath, fileRequest.TargetDirectory).ConfigureAwait(true);
+            if (refreshed is null)
+            {
+                return;
+            }
+
+            var canResume = refreshed.TotalBytes == fileRequest.TotalBytes &&
+                            string.Equals(refreshed.Sha256, fileRequest.Sha256, StringComparison.OrdinalIgnoreCase);
+            var retryRequest = refreshed with
+            {
+                JobId = canResume ? fileRequest.JobId : Guid.NewGuid().ToString("N"),
+                AttemptResume = canResume
+            };
+
+            _log.Info(canResume
+                ? $"正在从断点重试向 {session.Name} 传送单文件：{fileRequest.FileName}"
+                : $"源文件已变化，改为完整重传：{fileRequest.FileName} → {session.Name}");
+            StatusMessage = canResume
+                ? $"正在从断点重试向 {session.Name} 传送单文件…"
+                : $"正在重新向 {session.Name} 传送单文件…";
+            await SendSingleFileToSlaveAsync(session, retryRequest).ConfigureAwait(true);
+
+            StatusMessage = session.Stage == SlaveStage.Completed
+                ? $"单文件重试成功：{session.Name}"
+                : $"单文件重试失败：{session.Name}";
+            return;
+        }
+
+        if (_lastPackage is null || !File.Exists(_lastPackage.ZipPath))
+        {
+            _dialogs.ShowError("没有可重试的分发包", "请先执行一次分发，生成压缩包后才能重试。");
             return;
         }
 
@@ -1110,6 +1517,30 @@ public sealed class MasterViewModel : ObservableObject
         Slaves.Remove(session);
         OnPropertyChanged(nameof(SlaveCount));
         OnPropertyChanged(nameof(SlaveCountText));
+    }
+
+    /// <summary>打开指定从站的文件传输窗口；从站忙或断线时不打开，避免影响正在执行的任务。</summary>
+    private void OpenFileTransfer(object? parameter)
+    {
+        if (parameter is not SlaveConnection session)
+        {
+            return;
+        }
+
+        if (!session.CanAcceptJob)
+        {
+            _dialogs.ShowInfo("无法传输文件", "该从站正在执行任务或已断开连接，请稍后再试。");
+            return;
+        }
+
+        try
+        {
+            _dialogs.ShowFileTransfer(session);
+        }
+        catch (Exception ex)
+        {
+            _dialogs.ShowError("打开文件传输失败", ex.Message);
+        }
     }
 
     private void ClearFinished()

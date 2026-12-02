@@ -413,7 +413,6 @@ internal static class Program
                         }
                     }
                 }
-
                 await Task.Delay(100).ConfigureAwait(false);
             }
         }

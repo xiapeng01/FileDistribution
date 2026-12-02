@@ -16,6 +16,17 @@ public static class MessageTypes
     public const string Notice = "notice";
     public const string TargetAck = "targetAck";
 
+    /// <summary>单文件续传探测应答：从站回报已收到的字节数（从站 → 主站）。</summary>
+    public const string SingleFileProbeAck = "singleFileProbeAck";
+
+    /// <summary>目录列表结果（从站 → 主站，条目放在二进制负载中）。</summary>
+    public const string FsListResult = "fsListResult";
+
+    /// <summary>从站向主站发送文件/文件夹的开始、分块与结束。</summary>
+    public const string UploadBegin = "uploadBegin";
+    public const string UploadChunk = "uploadChunk";
+    public const string UploadEnd = "uploadEnd";
+
     // 主站 -> 从站
     public const string HelloAck = "helloAck";
     public const string DeployBegin = "deployBegin";
@@ -32,6 +43,15 @@ public static class MessageTypes
 
     /// <summary>分发前清空从站目标目录内容。</summary>
     public const string ClearTarget = "clearTarget";
+
+    /// <summary>单文件续传探测：询问从站已收到多少字节（主站 → 从站）。</summary>
+    public const string SingleFileProbe = "singleFileProbe";
+
+    /// <summary>枚举从站目录（主站 → 从站）。</summary>
+    public const string FsList = "fsList";
+
+    /// <summary>请求从站发送文件/文件夹到主站（主站 → 从站）。</summary>
+    public const string FsPull = "fsPull";
 }
 
 /// <summary>所有消息共用的信封结构，二进制负载由帧协议单独携带。</summary>
@@ -68,10 +88,25 @@ public sealed class Envelope
 
     public string? Sha256 { get; set; }
 
+    /// <summary>单文件续传：从站已收到的字节数（探测应答与 deployBegin 使用）。</summary>
+    public long ResumeOffset { get; set; }
+
     /// <summary>deployBegin 专用：true 表示这是主站升级包，从站接收后应自升级重启而非替换目标目录。</summary>
     public bool Upgrade { get; set; }
 
-    /// <summary>从站接收目录（主站下发 setTarget、从站回报 notice/targetAck 时使用）。</summary>
+    /// <summary>
+    /// deployBegin 专用：true 表示单文件传输，从站只校验并保存文件到目标目录，
+    /// 不解压、不执行前置/后置脚本或进程操作。TargetPath 为单文件目标目录（为空时使用从站接收目录）。
+    /// </summary>
+    public bool SingleFile { get; set; }
+
+    /// <summary>
+    /// 文件夹传输：true 表示负载是文件夹压缩包，接收方解压到 TargetPath/FolderName 下（合并覆盖，不删除）。
+    /// 用于 deployBegin（主站→从站）与 uploadBegin（从站→主站）。
+    /// </summary>
+    public bool DirectoryTransfer { get; set; }
+
+    /// <summary>从站接收目录（主站下发 setTarget、从站回报 notice/targetAck；单文件传输时为目标目录）。</summary>
     public string? TargetPath { get; set; }
 
     /// <summary>脚本内容（主站下发 runScript 时使用）。</summary>

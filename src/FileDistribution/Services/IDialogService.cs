@@ -1,4 +1,5 @@
 using FileDistribution.Core.Discovery;
+using FileDistribution.Core.Master;
 
 namespace FileDistribution.Services;
 
@@ -8,6 +9,12 @@ public interface IDialogService
     MasterBeacon? PickMaster(IReadOnlyList<MasterBeacon> masters);
 
     string? PickFolder(string? initialDirectory);
+
+    /// <summary>选择要传送的单个文件；取消返回 null。</summary>
+    string? PickFile(string? initialDirectory);
+
+    /// <summary>打开指定从站的双向文件传输窗口（模态，关闭后返回）。</summary>
+    void ShowFileTransfer(SlaveConnection slave);
 
     /// <summary>弹出文本输入框；取消返回 null。</summary>
     string? PromptText(string title, string label, string? initialValue);

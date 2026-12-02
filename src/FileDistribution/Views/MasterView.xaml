@@ -65,6 +65,42 @@
                 </StackPanel>
             </Border>
 
+            <!-- 单文件传送：不执行打包分发的前置/后置操作 -->
+            <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="传送单文件" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="只传输选中的文件本身：不打包、不清空目录、不执行任何前置/后置脚本。目标目录留空时使用从站的接收目录。"
+                               Style="{StaticResource Caption}" Margin="0,4,0,12" TextWrapping="Wrap" />
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="70" />
+                            <ColumnDefinition Width="240" />
+                            <ColumnDefinition Width="70" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="目标从站" Foreground="#374151" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" ItemsSource="{Binding FileTargets}"
+                                  SelectedItem="{Binding SelectedFileTarget, Mode=TwoWay}"
+                                  VerticalContentAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="目标目录" Foreground="#374151"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" />
+                        <TextBox Grid.Column="3" Style="{StaticResource InputBox}"
+                                 ToolTip="留空则使用从站自己的接收目录"
+                                 Text="{Binding SingleFileTargetDirectory, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
+                        <Button Grid.Column="4" Content="浏览…" Style="{StaticResource SecondaryButton}"
+                                Padding="14,6" FontSize="12" Margin="10,0,0,0"
+                                Command="{Binding BrowseSingleFileTargetCommand}" />
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+                        <Button Content="传送单文件" Style="{StaticResource PrimaryButton}"
+                                Command="{Binding SendSingleFileCommand}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
             <!-- CMD 脚本下发（可折叠） -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,12">
                 <Expander IsExpanded="False">
@@ -208,9 +244,14 @@
             <Border Style="{StaticResource Card}">
                 <StackPanel>
                     <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="强制更新全部从站"
+                                Style="{StaticResource SecondaryButton}"
+                                Padding="12,5" FontSize="12" Margin="12,0,0,0"
+                                Command="{Binding ForceUpgradeAllCommand}"
+                                ToolTip="忽略版本号，把所有已连接从站更新到主站当前版本（控制台从站使用 Console 目录版本）；从站会自行重启" />
                         <TextBlock DockPanel.Dock="Right" Text="{Binding SlaveCountText}"
                                    Style="{StaticResource Caption}" VerticalAlignment="Center" />
-                        <TextBlock Text="在线从站" Style="{StaticResource SectionTitle}" />
+                        <TextBlock Text="在线从站" Style="{StaticResource SectionTitle}" VerticalAlignment="Center" />
                     </DockPanel>
 
                     <Border Background="{StaticResource SoftBackground}" CornerRadius="6" Padding="14,12"
@@ -229,9 +270,9 @@
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="1.3*" />
+                                                <ColumnDefinition Width="240" />
                                                 <ColumnDefinition Width="90" />
-                                                <ColumnDefinition Width="1.7*" />
+                                                <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
 
@@ -241,14 +282,17 @@
                                             <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
-                                                               VerticalAlignment="Center" />
+                                                               VerticalAlignment="Center"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip="{Binding Name}" />
                                                     <Border Background="#7C3AED" CornerRadius="4"
                                                             Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center"
                                                             Visibility="{Binding IsConsoleClient, Converter={StaticResource BoolToVisibility}}">
                                                         <TextBlock Text="控制台" FontSize="10" Foreground="White" />
                                                     </Border>
                                                 </StackPanel>
-                                                <TextBlock Style="{StaticResource Caption}">
+                                                <TextBlock Style="{StaticResource Caption}"
+                                                           TextTrimming="CharacterEllipsis">
                                                     <Run Text="{Binding RemoteAddress, Mode=OneWay}" /><Run Text="  ·  v" /><Run Text="{Binding AppVersion, Mode=OneWay}" />
                                                 </TextBlock>
                                                 <TextBlock Text="{Binding TargetDisplay}" Style="{StaticResource Caption}"
@@ -276,6 +320,12 @@
                                                         Visibility="{Binding NeedsUpgrade, Converter={StaticResource BoolToVisibility}}"
                                                         Command="{Binding DataContext.UpgradeSlaveCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}" />
+                                                <Button Content="文件传输" Style="{StaticResource SecondaryButton}"
+                                                        Padding="12,6" FontSize="12" Margin="0,0,6,0"
+                                                        ToolTip="浏览本机与从站目录，双向传输文件或文件夹（只覆盖同名文件，不删除其他内容）"
+                                                        IsEnabled="{Binding CanAcceptJob}"
+                                                        Command="{Binding DataContext.FileTransferCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}" />
                                                 <Button Content="分发" Style="{StaticResource PrimaryButton}"
                                                         Padding="12,6" FontSize="12" Margin="0,0,6,0"
                                                         IsEnabled="{Binding CanAcceptJob}"
@@ -287,6 +337,7 @@
                                                         CommandParameter="{Binding}" />
                                                 <Button Content="重试" Style="{StaticResource SecondaryButton}"
                                                         Padding="12,6" FontSize="12" Margin="0,0,6,0"
+                                                        ToolTip="重试该从站最近一次分发或单文件传送（单文件优先断点续传）"
                                                         IsEnabled="{Binding CanAcceptJob}"
                                                         Command="{Binding DataContext.RetryCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}" />

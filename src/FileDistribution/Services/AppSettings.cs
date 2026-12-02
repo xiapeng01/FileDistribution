@@ -25,6 +25,7 @@ public sealed class AppSettings : ObservableObject
     private string _rememberedMasterHost = string.Empty;
     private int _rememberedMasterPort;
     private string _defaultSlaveTargetDirectory = string.Empty;
+    private string _singleFileTargetDirectory = string.Empty;
     private string _extraMasterEndpoints = string.Empty;
     private string _preDeployScript = string.Empty;
     private string _postDeployScript = string.Empty;
@@ -102,6 +103,13 @@ public sealed class AppSettings : ObservableObject
     {
         get => _defaultSlaveTargetDirectory;
         set => SetProperty(ref _defaultSlaveTargetDirectory, value);
+    }
+
+    /// <summary>主站：单文件传送的目标目录；为空时使用从站自己的接收目录。</summary>
+    public string SingleFileTargetDirectory
+    {
+        get => _singleFileTargetDirectory;
+        set => SetProperty(ref _singleFileTargetDirectory, value);
     }
 
     /// <summary>从站：附加扫描的主站地址，每行一个 IP 或 IP:端口。</summary>
@@ -183,6 +191,7 @@ public sealed class AppSettings : ObservableObject
         RememberedMasterHost = RememberedMasterHost,
         RememberedMasterPort = RememberedMasterPort,
         DefaultSlaveTargetDirectory = DefaultSlaveTargetDirectory,
+        SingleFileTargetDirectory = SingleFileTargetDirectory,
         ExtraMasterEndpoints = ExtraMasterEndpoints,
         PreDeployScript = PreDeployScript,
         PostDeployScript = PostDeployScript,
@@ -207,6 +216,7 @@ public sealed class AppSettings : ObservableObject
         RememberedMasterHost = other.RememberedMasterHost;
         RememberedMasterPort = other.RememberedMasterPort;
         DefaultSlaveTargetDirectory = other.DefaultSlaveTargetDirectory;
+        SingleFileTargetDirectory = other.SingleFileTargetDirectory;
         ExtraMasterEndpoints = other.ExtraMasterEndpoints;
         PreDeployScript = other.PreDeployScript;
         PostDeployScript = other.PostDeployScript;
@@ -286,6 +296,8 @@ public sealed class SettingsService
                     settings.TargetDirectory = PathHelper.NormalizeDirectory(settings.TargetDirectory);
                     settings.DefaultSlaveTargetDirectory =
                         PathHelper.NormalizeDirectory(settings.DefaultSlaveTargetDirectory);
+                    settings.SingleFileTargetDirectory =
+                        PathHelper.NormalizeDirectory(settings.SingleFileTargetDirectory);
                     return settings;
                 }
             }

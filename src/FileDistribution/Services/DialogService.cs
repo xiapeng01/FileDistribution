@@ -1,6 +1,8 @@
 using System.IO;
 using System.Windows;
 using FileDistribution.Core.Discovery;
+using FileDistribution.Core.Master;
+using FileDistribution.ViewModels;
 using FileDistribution.Views;
 using Microsoft.Win32;
 
@@ -32,6 +34,36 @@ public sealed class DialogService : IDialogService
         }
 
         return dialog.ShowDialog() == true ? dialog.FolderName : null;
+    }
+
+    public string? PickFile(string? initialDirectory)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择要传送的文件",
+            Multiselect = false,
+            CheckFileExists = true,
+            CheckPathExists = true,
+            Filter = "所有文件|*.*"
+        };
+
+        if (!string.IsNullOrWhiteSpace(initialDirectory) && Directory.Exists(initialDirectory))
+        {
+            dialog.InitialDirectory = initialDirectory;
+        }
+
+        return dialog.ShowDialog() == true ? dialog.FileName : null;
+    }
+
+    public void ShowFileTransfer(SlaveConnection slave)
+    {
+        var viewModel = new FileTransferViewModel(slave, this);
+        var window = new FileTransferWindow(viewModel)
+        {
+            Owner = Application.Current?.MainWindow
+        };
+
+        window.ShowDialog();
     }
 
     public string AskScriptDecision(string slaveName, string stageName, string output)

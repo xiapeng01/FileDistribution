@@ -27,6 +27,7 @@ public sealed class SettingsViewModel : ObservableObject
         CancelCommand = new RelayCommand(() => CloseRequested?.Invoke());
         BrowseSourceCommand = new RelayCommand(BrowseSource);
         BrowseTargetCommand = new RelayCommand(BrowseTarget);
+        BrowseSingleFileTargetCommand = new RelayCommand(BrowseSingleFileTarget);
     }
 
     public event Action? Applied;
@@ -40,6 +41,8 @@ public sealed class SettingsViewModel : ObservableObject
     public RelayCommand BrowseSourceCommand { get; }
 
     public RelayCommand BrowseTargetCommand { get; }
+
+    public RelayCommand BrowseSingleFileTargetCommand { get; }
 
     public bool IsMasterRole
     {
@@ -169,6 +172,20 @@ public sealed class SettingsViewModel : ObservableObject
             if (_draft.DefaultSlaveTargetDirectory != value)
             {
                 _draft.DefaultSlaveTargetDirectory = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>主站：单文件传送目标目录；为空时使用从站自己的接收目录。</summary>
+    public string SingleFileTargetDirectory
+    {
+        get => _draft.SingleFileTargetDirectory;
+        set
+        {
+            if (_draft.SingleFileTargetDirectory != value)
+            {
+                _draft.SingleFileTargetDirectory = value;
                 OnPropertyChanged();
             }
         }
@@ -319,6 +336,7 @@ public sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(SourceDirectory));
         OnPropertyChanged(nameof(TargetDirectory));
         OnPropertyChanged(nameof(DefaultSlaveTargetDirectory));
+        OnPropertyChanged(nameof(SingleFileTargetDirectory));
         OnPropertyChanged(nameof(ExtraMasterEndpoints));
         OnPropertyChanged(nameof(PreDeployScript));
         OnPropertyChanged(nameof(PostDeployScript));
@@ -346,14 +364,25 @@ public sealed class SettingsViewModel : ObservableObject
         }
     }
 
+    private void BrowseSingleFileTarget()
+    {
+        var folder = _dialogs.PickFolder(SingleFileTargetDirectory);
+        if (folder is not null)
+        {
+            SingleFileTargetDirectory = folder;
+        }
+    }
+
     private bool Save()
     {
         _draft.SourceDirectory = PathHelper.NormalizeDirectory(_draft.SourceDirectory);
         _draft.TargetDirectory = PathHelper.NormalizeDirectory(_draft.TargetDirectory);
         _draft.DefaultSlaveTargetDirectory = PathHelper.NormalizeDirectory(_draft.DefaultSlaveTargetDirectory);
+        _draft.SingleFileTargetDirectory = PathHelper.NormalizeDirectory(_draft.SingleFileTargetDirectory);
         OnPropertyChanged(nameof(SourceDirectory));
         OnPropertyChanged(nameof(TargetDirectory));
         OnPropertyChanged(nameof(DefaultSlaveTargetDirectory));
+        OnPropertyChanged(nameof(SingleFileTargetDirectory));
 
         if (string.IsNullOrWhiteSpace(ClientName))
         {
@@ -432,6 +461,16 @@ public sealed class SettingsViewModel : ObservableObject
             if (error is not null)
             {
                 _dialogs.ShowError("设置无效", $"默认从站接收目录无效：{error}");
+                return false;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(SingleFileTargetDirectory))
+        {
+            var error = DirectoryInstaller.ValidateTargetDirectory(SingleFileTargetDirectory);
+            if (error is not null)
+            {
+                _dialogs.ShowError("设置无效", $"单文件目标目录无效：{error}");
                 return false;
             }
         }

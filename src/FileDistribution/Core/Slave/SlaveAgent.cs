@@ -4,8 +4,10 @@ using System.IO.Compression;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
+using FileDistribution.Core.Files;
 using FileDistribution.Core.Discovery;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Protocol;
@@ -25,6 +27,7 @@ public sealed class SlaveAgent : IAsyncDisposable
     private Task? _loopTask;
     private IncomingJob? _activeJob;
     private readonly SemaphoreSlim _cmdGate = new(1, 1);
+    private readonly SemaphoreSlim _pullGate = new(1, 1);
     private string _targetDirectory = string.Empty;
     private string _clientName = Environment.MachineName;
     private int _disposed;
@@ -277,7 +280,7 @@ public sealed class SlaveAgent : IAsyncDisposable
         finally
         {
             IsConnected = false;
-            CancelActiveJob();
+            CancelActiveJob(keepPartial: true);
             try
             {
                 if (_channel is not null)
@@ -318,6 +321,19 @@ public sealed class SlaveAgent : IAsyncDisposable
                 await CompleteJobAsync(message.JobId, cancellationToken).ConfigureAwait(false);
                 return true;
 
+            case MessageTypes.SingleFileProbe:
+                await HandleSingleFileProbeAsync(message).ConfigureAwait(false);
+                return true;
+
+            case MessageTypes.FsList:
+                await HandleFsListAsync(message).ConfigureAwait(false);
+                return true;
+
+            case MessageTypes.FsPull:
+                // 上传可能持续很久，放到后台任务，避免阻塞接收循环（心跳/其他指令仍可处理）。
+                _ = Task.Run(() => HandleFsPullAsync(message, cancellationToken));
+                return true;
+
             case MessageTypes.SetTarget:
                 await HandleSetTargetAsync(message, cancellationToken).ConfigureAwait(false);
                 return true;
@@ -354,30 +370,128 @@ public sealed class SlaveAgent : IAsyncDisposable
 
     private void BeginJob(Envelope message)
     {
-        CancelActiveJob();
+        // 单文件未完成的临时分片保留在磁盘上，便于下次重试断点续传；压缩包一律清理。
+        CancelActiveJob(keepPartial: true);
 
         var jobId = string.IsNullOrWhiteSpace(message.JobId) ? Guid.NewGuid().ToString("N") : message.JobId!;
+        var isSingleFile = message.SingleFile;
+        var isDirectoryTransfer = message.DirectoryTransfer && !isSingleFile && !message.Upgrade;
         var directory = TempPaths.EnsureSubDirectory("incoming");
-        var tempPath = Path.Combine(directory, jobId + ".zip");
+        var tempPath = Path.Combine(directory, jobId + (isSingleFile ? ".part" : ".zip"));
 
-        var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var resumeOffset = 0L;
+        FileStream stream;
+
+        if (isSingleFile && message.ResumeOffset > 0 && File.Exists(tempPath))
+        {
+            // 续传：沿用上次未完成的临时文件，从已收到的字节处继续写入。
+            var offset = Math.Clamp(message.ResumeOffset, 0, message.TotalBytes);
+            if (offset > 0 && offset <= new FileInfo(tempPath).Length)
+            {
+                stream = new FileStream(tempPath, FileMode.Open, FileAccess.Write, FileShare.None, 128 * 1024,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                stream.SetLength(offset);
+                stream.Seek(offset, SeekOrigin.Begin);
+                resumeOffset = offset;
+            }
+            else
+            {
+                stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+            }
+        }
+        else
+        {
+            stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+
+        string? singleFilePath = null;
+        string? directoryDestination = null;
+        string? rejectReason;
+
+        if (isSingleFile)
+        {
+            // 目标目录：主站指定优先，未指定时使用从站接收目录；文件名只取最后一段，防止路径穿越。
+            var fileName = FileSystemHelper.SafeFileName(message.FileName, jobId);
+            try
+            {
+                var targetDirectory = string.IsNullOrWhiteSpace(message.TargetPath)
+                    ? _targetDirectory
+                    : PathHelper.NormalizeDirectory(message.TargetPath);
+                rejectReason = DirectoryInstaller.ValidateTargetDirectory(targetDirectory);
+                if (rejectReason is null)
+                {
+                    singleFilePath = Path.Combine(targetDirectory, fileName);
+                }
+            }
+            catch (Exception ex)
+            {
+                rejectReason = $"单文件目标目录无效：{ex.Message}";
+            }
+        }
+        else if (isDirectoryTransfer)
+        {
+            var folderName = FileSystemHelper.SafeFileName(message.FileName, jobId);
+            try
+            {
+                var targetDirectory = string.IsNullOrWhiteSpace(message.TargetPath)
+                    ? _targetDirectory
+                    : PathHelper.NormalizeDirectory(message.TargetPath);
+                rejectReason = DirectoryInstaller.ValidateTargetDirectory(targetDirectory);
+                if (rejectReason is null)
+                {
+                    directoryDestination = Path.Combine(targetDirectory, folderName);
+                }
+            }
+            catch (Exception ex)
+            {
+                rejectReason = $"文件夹目标目录无效：{ex.Message}";
+            }
+        }
+        else
+        {
+            // 升级包不依赖接收目录有效性
+            rejectReason = message.Upgrade ? null : GetTargetProblem();
+        }
 
         _activeJob = new IncomingJob(jobId, tempPath, stream)
         {
             TotalBytes = message.TotalBytes,
             Sha256 = message.Sha256,
             IsUpgrade = message.Upgrade,
-            // 升级包不依赖接收目录有效性
-            RejectReason = message.Upgrade ? null : GetTargetProblem()
+            IsSingleFile = isSingleFile,
+            IsDirectoryTransfer = isDirectoryTransfer,
+            SingleFilePath = singleFilePath,
+            DirectoryDestination = directoryDestination,
+            RejectReason = rejectReason,
+            Received = resumeOffset
         };
 
-        ReportStage(SlaveStage.Transferring, 0,
-            _activeJob.RejectReason ?? "正在接收压缩包…");
+        var transferHint = isSingleFile
+            ? (resumeOffset > 0 ? $"正在从 {DeployPackage.FormatSize(resumeOffset)} 处续传…" : "正在接收单文件…")
+            : isDirectoryTransfer
+                ? "正在接收文件夹…"
+                : "正在接收压缩包…";
+        ReportStage(SlaveStage.Transferring,
+            message.TotalBytes <= 0 ? 0 : Math.Clamp(resumeOffset * 100.0 / message.TotalBytes, 0, 100),
+            _activeJob.RejectReason ?? transferHint);
 
-        _log.Info(message.Upgrade
-            ? $"开始接收主站升级包：{message.FileName ?? jobId}（{DeployPackage.FormatSize(message.TotalBytes)}）"
-            : $"开始接收分发包：{message.FileName ?? jobId}（{DeployPackage.FormatSize(message.TotalBytes)}）");
+        if (isSingleFile)
+        {
+            var resumeHint = resumeOffset > 0 ? $"（从 {DeployPackage.FormatSize(resumeOffset)} 处续传）" : string.Empty;
+            _log.Info($"开始接收单文件：{message.FileName ?? jobId} → {singleFilePath ?? "（目标目录不可用）"}{resumeHint}");
+        }
+        else if (isDirectoryTransfer)
+        {
+            _log.Info($"开始接收文件夹：{message.FileName ?? jobId} → {directoryDestination ?? "（目标目录不可用）"}");
+        }
+        else
+        {
+            _log.Info(message.Upgrade
+                ? $"开始接收主站升级包：{message.FileName ?? jobId}（{DeployPackage.FormatSize(message.TotalBytes)}）"
+                : $"开始接收分发包：{message.FileName ?? jobId}（{DeployPackage.FormatSize(message.TotalBytes)}）");
+        }
     }
 
     private async Task AppendChunkAsync(byte[] payload, CancellationToken cancellationToken)
@@ -421,14 +535,34 @@ public sealed class SlaveAgent : IAsyncDisposable
                 throw new InvalidOperationException(job.RejectReason);
             }
 
-            ReportStage(SlaveStage.Extracting, 0, "正在校验压缩包…");
-            await SendStatusAsync(activeId, "verifying", 0, "正在校验压缩包…").ConfigureAwait(false);
+            ReportStage(SlaveStage.Verifying, 0, "正在校验文件…");
+            await SendStatusAsync(activeId, "verifying", 0, "正在校验文件…").ConfigureAwait(false);
 
             var actualHash = await ComputeSha256Async(job.TempPath, cancellationToken).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(job.Sha256) &&
                 !string.Equals(actualHash, job.Sha256, StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidDataException($"压缩包校验失败（期望 {job.Sha256}，实际 {actualHash}）。");
+                if (job.IsSingleFile)
+                {
+                    // 续传的分片可能来自已变化的文件：删除后让下次重试从头开始，避免反复续传坏数据。
+                    TryDeleteFile(job.TempPath);
+                }
+
+                throw new InvalidDataException($"文件校验失败（期望 {job.Sha256}，实际 {actualHash}）。");
+            }
+
+            // 文件夹：解压到目标目录下的同名文件夹（合并覆盖，不删除已有内容）。
+            if (job.IsDirectoryTransfer)
+            {
+                await SaveDirectoryTransferAsync(job, activeId, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            // 单文件：只保存文件本身，不解压、不执行任何脚本。
+            if (job.IsSingleFile)
+            {
+                await SaveSingleFileAsync(job, activeId, cancellationToken).ConfigureAwait(false);
+                return;
             }
 
             // 升级包：解压到暂存目录并生成升级脚本，宿主退出后由脚本完成替换与重启。
@@ -481,7 +615,12 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
         finally
         {
-            TryDeleteFile(job.TempPath);
+            // 单文件失败时保留临时分片以便断点续传；目标目录无效（未写入任何数据）时直接清理。
+            if (!job.IsSingleFile || (job.Received == 0 && job.RejectReason is not null))
+            {
+                TryDeleteFile(job.TempPath);
+            }
+
             if (!job.IsUpgrade)
             {
                 await Task.Delay(150).ConfigureAwait(false);
@@ -491,6 +630,72 @@ public sealed class SlaveAgent : IAsyncDisposable
                 }
             }
         }
+    }
+
+    /// <summary>把已校验的文件夹压缩包解压到目标目录（合并覆盖，不删除已有内容）。</summary>
+    private async Task SaveDirectoryTransferAsync(IncomingJob job, string activeId,
+        CancellationToken cancellationToken)
+    {
+        if (job.TotalBytes > 0 && job.Received != job.TotalBytes)
+        {
+            throw new InvalidDataException(
+                $"文件夹压缩包大小不符：期望 {job.TotalBytes} 字节，实际接收 {job.Received} 字节。");
+        }
+
+        var destination = job.DirectoryDestination
+                          ?? throw new InvalidOperationException("文件夹目标目录不可用。");
+
+        ReportStage(SlaveStage.Extracting, 0, "正在解压文件夹…");
+        await SendStatusAsync(activeId, "extracting", 0, "正在解压文件夹…").ConfigureAwait(false);
+
+        var lastReport = DateTime.MinValue;
+        await Task.Run(() => FileSystemHelper.ExtractZipInto(job.TempPath, destination, percent =>
+        {
+            ReportStage(SlaveStage.Extracting, percent, $"正在解压文件夹 {percent:0}%");
+            if (DateTime.UtcNow - lastReport > TimeSpan.FromMilliseconds(300))
+            {
+                lastReport = DateTime.UtcNow;
+                _ = SendStatusAsync(activeId, "extracting", percent, $"正在解压文件夹 {percent:0}%");
+            }
+        }, cancellationToken), cancellationToken).ConfigureAwait(false);
+
+        var message = $"文件夹已保存：{destination}";
+        ReportStage(SlaveStage.Completed, 100, message);
+        await SendStatusAsync(activeId, "extracting", 100, message).ConfigureAwait(false);
+        await SendResultAsync(activeId, true, message).ConfigureAwait(false);
+        JobCompleted?.Invoke(true, message);
+        _log.Success(message);
+    }
+
+    /// <summary>把已校验的单文件保存到目标目录；不做解压、清空或脚本操作。</summary>
+    private async Task SaveSingleFileAsync(IncomingJob job, string activeId, CancellationToken cancellationToken)
+    {
+        if (job.TotalBytes > 0 && job.Received != job.TotalBytes)
+        {
+            throw new InvalidDataException(
+                $"文件大小不符：期望 {job.TotalBytes} 字节，实际接收 {job.Received} 字节。");
+        }
+
+        var destination = job.SingleFilePath
+                          ?? throw new InvalidOperationException("单文件目标路径不可用。");
+        var directory = Path.GetDirectoryName(destination);
+        if (string.IsNullOrEmpty(directory))
+        {
+            throw new InvalidOperationException("无法解析单文件目标目录。");
+        }
+
+        await Task.Run(() =>
+        {
+            Directory.CreateDirectory(directory);
+            File.Move(job.TempPath, destination, overwrite: true);
+        }, cancellationToken).ConfigureAwait(false);
+
+        var message = $"单文件已保存：{destination}";
+        ReportStage(SlaveStage.Completed, 100, message);
+        await SendStatusAsync(activeId, "verifying", 100, message).ConfigureAwait(false);
+        await SendResultAsync(activeId, true, message).ConfigureAwait(false);
+        JobCompleted?.Invoke(true, message);
+        _log.Success(message);
     }
 
     /// <summary>
@@ -776,6 +981,193 @@ public sealed class SlaveAgent : IAsyncDisposable
         catch
         {
             // 连接已断开，由接收循环收尾。
+        }
+    }
+
+    /// <summary>回应主站的续传探测：返回该单文件任务未完成临时分片已接收的字节数。</summary>
+    private async Task HandleSingleFileProbeAsync(Envelope message)
+    {
+        var jobId = message.JobId ?? string.Empty;
+        long offset = 0;
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(jobId))
+            {
+                var path = Path.Combine(TempPaths.EnsureSubDirectory("incoming"), jobId + ".part");
+                if (File.Exists(path))
+                {
+                    var length = new FileInfo(path).Length;
+                    if (length > 0 && (message.TotalBytes <= 0 || length <= message.TotalBytes))
+                    {
+                        offset = length;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 探测失败按 0 处理，主站会完整重发。
+            offset = 0;
+        }
+
+        await SendAsync(new Envelope
+        {
+            Type = MessageTypes.SingleFileProbeAck,
+            JobId = jobId,
+            ResumeOffset = offset,
+            Success = true
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>处理主站的目录枚举请求；失败时返回错误说明而不是抛出异常。</summary>
+    private async Task HandleFsListAsync(Envelope message)
+    {
+        DirectoryListing listing;
+        try
+        {
+            listing = FileSystemHelper.List(message.TargetPath);
+        }
+        catch (Exception ex)
+        {
+            // 兜底：任何未预料的异常都转成列表错误，避免中断整个接收循环。
+            listing = new DirectoryListing(false, message.TargetPath ?? string.Empty,
+                Array.Empty<FileEntryDto>(), $"读取目录失败：{ex.Message}");
+        }
+
+        var payload = JsonSerializer.SerializeToUtf8Bytes(listing.Entries, ProtocolJson.Options);
+
+        await SendAsync(new Envelope
+        {
+            Type = MessageTypes.FsListResult,
+            JobId = message.JobId,
+            TargetPath = listing.Path,
+            Success = listing.Success,
+            Message = listing.Error,
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        }, payload).ConfigureAwait(false);
+    }
+
+    /// <summary>按主站请求把本地文件/文件夹发送到主站；文件夹先压缩，发送完删除临时包。</summary>
+    private async Task HandleFsPullAsync(Envelope message, CancellationToken cancellationToken)
+    {
+        await _pullGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+
+        var jobId = string.IsNullOrWhiteSpace(message.JobId) ? Guid.NewGuid().ToString("N") : message.JobId!;
+        string? tempZip = null;
+
+        try
+        {
+            var sourcePath = message.TargetPath;
+            if (string.IsNullOrWhiteSpace(sourcePath))
+            {
+                await SendUploadEndAsync(jobId, false, "未指定要发送的路径。").ConfigureAwait(false);
+                return;
+            }
+
+            var source = Path.GetFullPath(sourcePath);
+            var isDirectory = message.DirectoryTransfer;
+            string payloadPath;
+            string fileName;
+
+            if (isDirectory)
+            {
+                if (!Directory.Exists(source))
+                {
+                    await SendUploadEndAsync(jobId, false, $"文件夹不存在或不可访问：{source}").ConfigureAwait(false);
+                    return;
+                }
+
+                fileName = FileSystemHelper.SafeFileName(
+                    Path.GetFileName(Path.TrimEndingDirectorySeparator(source)), jobId);
+                tempZip = Path.Combine(TempPaths.EnsureSubDirectory("transfer"), jobId + ".zip");
+                await Task.Run(() => FileSystemHelper.CreateZipFromDirectory(source, tempZip, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+                payloadPath = tempZip;
+            }
+            else
+            {
+                if (!File.Exists(source))
+                {
+                    await SendUploadEndAsync(jobId, false, $"文件不存在或不可访问：{source}").ConfigureAwait(false);
+                    return;
+                }
+
+                fileName = Path.GetFileName(source);
+                payloadPath = source;
+            }
+
+            var info = new FileInfo(payloadPath);
+            var sha256 = await ComputeSha256Async(payloadPath, cancellationToken).ConfigureAwait(false);
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.UploadBegin,
+                JobId = jobId,
+                FileName = fileName,
+                TotalBytes = info.Length,
+                Sha256 = sha256,
+                DirectoryTransfer = isDirectory,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }).ConfigureAwait(false);
+
+            _log.Info($"正在向主站发送{(isDirectory ? "文件夹" : "文件")}：{source}");
+
+            var buffer = new byte[128 * 1024];
+            await using (var stream = new FileStream(payloadPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                             128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                int read;
+                while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    await SendAsync(new Envelope
+                    {
+                        Type = MessageTypes.UploadChunk,
+                        JobId = jobId
+                    }, buffer.AsMemory(0, read)).ConfigureAwait(false);
+                }
+            }
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.UploadEnd,
+                JobId = jobId,
+                TotalBytes = info.Length,
+                Success = true
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await SendUploadEndAsync(jobId, false, "发送已取消。").ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"向主站发送文件失败：{ex.Message}");
+            await SendUploadEndAsync(jobId, false, ex.Message).ConfigureAwait(false);
+        }
+        finally
+        {
+            FileSystemHelper.TryDeleteFile(tempZip);
+            _pullGate.Release();
+        }
+    }
+
+    /// <summary>回报一次失败的发送结果；连接已断开时静默忽略，避免后台任务抛出未观察异常。</summary>
+    private async Task SendUploadEndAsync(string jobId, bool success, string message)
+    {
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.UploadEnd,
+                JobId = jobId,
+                Success = success,
+                Message = message
+            }).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 连接已断开，主站已无法收到回报。
         }
     }
 
@@ -1459,7 +1851,7 @@ public sealed class SlaveAgent : IAsyncDisposable
         => ReportStage(stage == "post" ? SlaveStage.Completed : SlaveStage.Transferring,
             stage == "post" ? 100 : 0, detail);
 
-    private async Task SendAsync(Envelope message)
+    private async Task SendAsync(Envelope message, ReadOnlyMemory<byte> payload = default)
     {
         if (_channel is null)
         {
@@ -1468,7 +1860,7 @@ public sealed class SlaveAgent : IAsyncDisposable
 
         try
         {
-            await _channel.SendAsync(message).ConfigureAwait(false);
+            await _channel.SendAsync(message, payload).ConfigureAwait(false);
         }
         catch
         {
@@ -1479,7 +1871,7 @@ public sealed class SlaveAgent : IAsyncDisposable
     private void ReportStage(SlaveStage stage, double percent, string? detail)
         => StageChanged?.Invoke(stage, Math.Clamp(percent, 0, 100), detail);
 
-    private void CancelActiveJob()
+    private void CancelActiveJob(bool keepPartial = false)
     {
         var job = _activeJob;
         if (job is null)
@@ -1497,7 +1889,11 @@ public sealed class SlaveAgent : IAsyncDisposable
             // 忽略。
         }
 
-        TryDeleteFile(job.TempPath);
+        // 单文件断线/退出时保留已收到的分片，供下次重试断点续传。
+        if (!keepPartial || !job.IsSingleFile)
+        {
+            TryDeleteFile(job.TempPath);
+        }
     }
 
     private static async Task<string> ComputeSha256Async(string path, CancellationToken cancellationToken)
@@ -1559,7 +1955,7 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
 
         _cts?.Dispose();
-        CancelActiveJob();
+        CancelActiveJob(keepPartial: true);
     }
 
     private sealed class IncomingJob
@@ -1587,5 +1983,17 @@ public sealed class SlaveAgent : IAsyncDisposable
 
         /// <summary>true 表示这是主站升级包（deployBegin.Upgrade = true）。</summary>
         public bool IsUpgrade { get; init; }
+
+        /// <summary>true 表示这是单文件传输（deployBegin.SingleFile = true）。</summary>
+        public bool IsSingleFile { get; init; }
+
+        /// <summary>true 表示这是文件夹传输（deployBegin.DirectoryTransfer = true）。</summary>
+        public bool IsDirectoryTransfer { get; init; }
+
+        /// <summary>单文件传输时校验后的最终保存路径。</summary>
+        public string? SingleFilePath { get; init; }
+
+        /// <summary>文件夹传输时解压到的最终文件夹路径。</summary>
+        public string? DirectoryDestination { get; init; }
     }
 }

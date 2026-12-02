@@ -315,6 +315,21 @@ public sealed class MasterServer : IAsyncDisposable
                     case MessageTypes.TargetAck:
                         connection.HandleTargetAck(frame.Value.Message);
                         break;
+                    case MessageTypes.SingleFileProbeAck:
+                        connection.HandleSingleFileProbeAck(frame.Value.Message);
+                        break;
+                    case MessageTypes.FsListResult:
+                        connection.HandleRemoteListing(frame.Value.Message, frame.Value.Payload);
+                        break;
+                    case MessageTypes.UploadBegin:
+                        await connection.HandleUploadBeginAsync(frame.Value.Message).ConfigureAwait(false);
+                        break;
+                    case MessageTypes.UploadChunk:
+                        await connection.HandleUploadChunkAsync(frame.Value.Payload).ConfigureAwait(false);
+                        break;
+                    case MessageTypes.UploadEnd:
+                        await connection.HandleUploadEndAsync(frame.Value.Message).ConfigureAwait(false);
+                        break;
                     case MessageTypes.Pong:
                         break;
                 }

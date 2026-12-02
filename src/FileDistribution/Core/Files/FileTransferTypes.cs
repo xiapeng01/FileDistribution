@@ -1,0 +1,261 @@
+using System.IO;
+using System.IO.Compression;
+
+namespace FileDistribution.Core.Files;
+
+/// <summary>目录中的一个文件或文件夹（用于列表协议与界面展示）。</summary>
+public sealed class FileEntryDto
+{
+    public string Name { get; set; } = string.Empty;
+
+    public string FullPath { get; set; } = string.Empty;
+
+    public bool IsDirectory { get; set; }
+
+    public long Size { get; set; }
+
+    public long ModifiedUtcTicks { get; set; }
+}
+
+/// <summary>一次目录枚举的结果；失败时 Error 为面向用户的说明。</summary>
+public sealed record DirectoryListing(
+    bool Success,
+    string Path,
+    IReadOnlyList<FileEntryDto> Entries,
+    string? Error);
+
+/// <summary>文件传输进度（百分比 + 状态说明）。</summary>
+public readonly record struct FileTransferProgress(double Percent, string Status);
+
+/// <summary>目录枚举、打包与安全解压等文件系统基础操作。</summary>
+public static class FileSystemHelper
+{
+    /// <summary>规范化路径；空值回退到当前用户目录。</summary>
+    public static string Normalize(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            path = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        var full = Path.GetFullPath(path!.Trim());
+        var root = Path.GetPathRoot(full);
+        if (!string.IsNullOrEmpty(root) &&
+            string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+        {
+            return full;
+        }
+
+        return Path.TrimEndingDirectorySeparator(full);
+    }
+
+    /// <summary>枚举目录内容；任何异常都转换为错误说明，不向外抛出。</summary>
+    public static DirectoryListing List(string? path)
+    {
+        string full;
+        try
+        {
+            full = Normalize(path);
+        }
+        catch (Exception ex) when (IsPathError(ex))
+        {
+            return new DirectoryListing(false, path ?? string.Empty, Array.Empty<FileEntryDto>(),
+                $"路径格式无效：{ex.Message}");
+        }
+
+        try
+        {
+            if (File.Exists(full))
+            {
+                return new DirectoryListing(false, full, Array.Empty<FileEntryDto>(), "该路径是一个文件，不是目录。");
+            }
+
+            if (!Directory.Exists(full))
+            {
+                return new DirectoryListing(false, full, Array.Empty<FileEntryDto>(), $"目录不存在或不可访问：{full}");
+            }
+
+            var entries = new List<FileEntryDto>();
+            var directory = new DirectoryInfo(full);
+
+            foreach (var child in directory.EnumerateFileSystemInfos())
+            {
+                try
+                {
+                    var isDirectory = child is DirectoryInfo;
+                    entries.Add(new FileEntryDto
+                    {
+                        Name = child.Name,
+                        FullPath = child.FullName,
+                        IsDirectory = isDirectory,
+                        Size = child is FileInfo file ? file.Length : 0,
+                        ModifiedUtcTicks = child.LastWriteTimeUtc.Ticks
+                    });
+                }
+                catch
+                {
+                    // 单个条目读取失败（权限/占用）时跳过，不影响整个目录。
+                }
+            }
+
+            entries.Sort(static (left, right) =>
+            {
+                if (left.IsDirectory != right.IsDirectory)
+                {
+                    return left.IsDirectory ? -1 : 1;
+                }
+
+                return string.Compare(left.Name, right.Name, StringComparison.OrdinalIgnoreCase);
+            });
+
+            return new DirectoryListing(true, full, entries, null);
+        }
+        catch (Exception ex) when (IsPathError(ex))
+        {
+            return new DirectoryListing(false, full, Array.Empty<FileEntryDto>(), DescribeError(ex, full));
+        }
+    }
+
+    /// <summary>把目录内容打包为 zip（不包含顶层目录本身）。</summary>
+    public static void CreateZipFromDirectory(string sourceDirectory, string zipPath,
+        CancellationToken cancellationToken = default)
+    {
+        var source = Path.GetFullPath(sourceDirectory);
+        var parent = Path.GetDirectoryName(zipPath);
+        if (!string.IsNullOrEmpty(parent))
+        {
+            Directory.CreateDirectory(parent);
+        }
+
+        if (File.Exists(zipPath))
+        {
+            File.Delete(zipPath);
+        }
+
+        using var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create);
+
+        foreach (var directory in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var relative = Path.GetRelativePath(source, directory).Replace('\\', '/');
+            if (!string.IsNullOrEmpty(relative) && relative != ".")
+            {
+                archive.CreateEntry(relative + "/");
+            }
+        }
+
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var relative = Path.GetRelativePath(source, file);
+            archive.CreateEntryFromFile(file, relative.Replace('\\', '/'), CompressionLevel.Optimal);
+        }
+    }
+
+    /// <summary>
+    /// 把 zip 解压到目标目录（合并覆盖，不删除目标目录已有内容），并阻止 zip 路径穿越。
+    /// </summary>
+    public static void ExtractZipInto(string zipPath, string destinationDirectory,
+        Action<double>? progress = null, CancellationToken cancellationToken = default)
+    {
+        var root = Path.GetFullPath(destinationDirectory);
+        Directory.CreateDirectory(root);
+        var rootWithSeparator = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        var total = archive.Entries.Count;
+
+        for (var index = 0; index < total; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var entry = archive.Entries[index];
+            if (string.IsNullOrEmpty(entry.Name) && string.IsNullOrEmpty(entry.FullName))
+            {
+                continue;
+            }
+
+            var relative = entry.FullName
+                .Replace('/', Path.DirectorySeparatorChar)
+                .Replace('\\', Path.DirectorySeparatorChar);
+            var target = Path.GetFullPath(Path.Combine(root, relative));
+
+            if (!target.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(target, root, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"压缩包包含非法路径：{entry.FullName}");
+            }
+
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                Directory.CreateDirectory(target);
+            }
+            else
+            {
+                var parent = Path.GetDirectoryName(target);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    Directory.CreateDirectory(parent);
+                }
+
+                entry.ExtractToFile(target, overwrite: true);
+            }
+
+            progress?.Invoke(total == 0 ? 100 : (index + 1) * 100.0 / total);
+        }
+    }
+
+    /// <summary>只保留文件名部分并过滤非法字符，防止路径穿越。</summary>
+    public static string SafeFileName(string? name, string fallback)
+    {
+        var fileName = Path.GetFileName(name ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(fileName) || fileName is "." or "..")
+        {
+            return fallback;
+        }
+
+        var invalid = Path.GetInvalidFileNameChars();
+        return fileName.IndexOfAny(invalid) >= 0
+            ? string.Concat(fileName.Select(c => invalid.Contains(c) ? '_' : c))
+            : fileName;
+    }
+
+    public static void TryDeleteFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // 忽略清理失败。
+        }
+    }
+
+    private static bool IsPathError(Exception ex) =>
+        ex is UnauthorizedAccessException
+            or DirectoryNotFoundException
+            or FileNotFoundException
+            or IOException
+            or ArgumentException
+            or NotSupportedException
+            or PathTooLongException
+            or System.Security.SecurityException;
+
+    private static string DescribeError(Exception ex, string path) => ex switch
+    {
+        UnauthorizedAccessException => $"没有权限访问该目录：{path}",
+        DirectoryNotFoundException => $"目录不存在或已被移除：{path}",
+        FileNotFoundException => $"目录不存在或已被移除：{path}",
+        PathTooLongException => $"路径过长，无法访问：{path}",
+        ArgumentException or NotSupportedException => $"路径格式无效：{path}",
+        _ => $"读取目录失败：{ex.Message}"
+    };
+}

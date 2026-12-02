@@ -1,9 +1,12 @@
 using System.Collections.Concurrent;
 using System.IO;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Windows.Media;
 using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
+using FileDistribution.Core.Files;
 using FileDistribution.Core.Protocol;
 
 namespace FileDistribution.Core.Master;
@@ -15,6 +18,9 @@ public enum SlaveStage
 
     /// <summary>传输中</summary>
     Transferring,
+
+    /// <summary>校验/保存中（单文件传输与压缩包校验共用）</summary>
+    Verifying,
 
     /// <summary>校验/解压中</summary>
     Extracting,
@@ -38,7 +44,10 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     private readonly SemaphoreSlim _deployLock = new(1, 1);
     private TaskCompletionSource<Envelope>? _resultSource;
     private TaskCompletionSource<Envelope>? _targetAckSource;
+    private TaskCompletionSource<Envelope>? _probeSource;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<Envelope>> _scriptResultSources = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<DirectoryListing>> _listingSources = new(StringComparer.Ordinal);
+    private PullReceiveContext? _pullContext;
     private SlaveStage _stage = SlaveStage.Waiting;
     private double _progress;
     private string _detail = "已连接，等待主站指令";
@@ -208,7 +217,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         }
     }
 
-    public bool IsBusy => Stage is SlaveStage.Transferring or SlaveStage.Extracting;
+    public bool IsBusy => Stage is SlaveStage.Transferring or SlaveStage.Verifying or SlaveStage.Extracting;
 
     public bool CanAcceptJob => Stage is SlaveStage.Waiting or SlaveStage.Completed or SlaveStage.Failed;
 
@@ -228,6 +237,50 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
 
     internal Task SendAsync(Envelope message, ReadOnlyMemory<byte> payload = default, CancellationToken cancellationToken = default)
         => _channel.SendAsync(message, payload, cancellationToken);
+
+    /// <summary>按 128KB 分块发送文件内容，并把发送进度更新到界面；startOffset 表示从该字节处续传。</summary>
+    private async Task SendChunksAsync(string jobId, string filePath, long totalBytes, string label,
+        CancellationToken token, long startOffset = 0, IProgress<FileTransferProgress>? progress = null)
+    {
+        var buffer = new byte[128 * 1024];
+        var lastPercent = -1.0;
+        long sent = 0;
+
+        await using (var file = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                         128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+        {
+            if (startOffset > 0)
+            {
+                sent = Math.Min(startOffset, file.Length);
+                file.Seek(sent, SeekOrigin.Begin);
+            }
+
+            int read;
+            while ((read = await file.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+            {
+                await SendAsync(new Envelope
+                {
+                    Type = MessageTypes.DeployChunk,
+                    JobId = jobId
+                }, buffer.AsMemory(0, read), token).ConfigureAwait(false);
+
+                sent += read;
+                var percent = totalBytes <= 0 ? 100 : sent * 100.0 / totalBytes;
+                Progress = Math.Clamp(percent, 0, 99.5);
+                Detail = $"{label} {DeployPackage.FormatSize(sent)} / {DeployPackage.FormatSize(totalBytes)}";
+
+                if (progress is not null)
+                {
+                    var rounded = Math.Floor(percent);
+                    if (rounded != lastPercent)
+                    {
+                        lastPercent = rounded;
+                        progress.Report(new FileTransferProgress(Math.Clamp(percent, 0, 100), Detail));
+                    }
+                }
+            }
+        }
+    }
 
     /// <summary>把整个压缩包分块发送给从站，并等待从站回报最终结果。</summary>
     public async Task DeployAsync(DeployPackage package, string? killPattern = null, string? preScript = null,
@@ -313,27 +366,8 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                 Detail = "目标目录已清空，正在发送压缩包…";
             }
 
-            var buffer = new byte[128 * 1024];
-            long sent = 0;
-
-            await using (var file = new FileStream(package.ZipPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                             128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                int read;
-                while ((read = await file.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
-                {
-                    await SendAsync(new Envelope
-                    {
-                        Type = MessageTypes.DeployChunk,
-                        JobId = package.JobId
-                    }, buffer.AsMemory(0, read), token).ConfigureAwait(false);
-
-                    sent += read;
-                    var percent = package.TotalBytes <= 0 ? 100 : sent * 100.0 / package.TotalBytes;
-                    Progress = Math.Clamp(percent, 0, 99.5);
-                    Detail = $"已发送 {DeployPackage.FormatSize(sent)} / {DeployPackage.FormatSize(package.TotalBytes)}";
-                }
-            }
+            await SendChunksAsync(package.JobId, package.ZipPath, package.TotalBytes, "已发送", token)
+                .ConfigureAwait(false);
 
             await SendAsync(new Envelope
             {
@@ -461,27 +495,8 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             }, default, token).ConfigureAwait(false);
 
-            var buffer = new byte[128 * 1024];
-            long sent = 0;
-
-            await using (var file = new FileStream(package.ZipPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                             128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                int read;
-                while ((read = await file.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
-                {
-                    await SendAsync(new Envelope
-                    {
-                        Type = MessageTypes.DeployChunk,
-                        JobId = package.JobId
-                    }, buffer.AsMemory(0, read), token).ConfigureAwait(false);
-
-                    sent += read;
-                    var percent = package.TotalBytes <= 0 ? 100 : sent * 100.0 / package.TotalBytes;
-                    Progress = Math.Clamp(percent, 0, 99.5);
-                    Detail = $"升级包已发送 {DeployPackage.FormatSize(sent)} / {DeployPackage.FormatSize(package.TotalBytes)}";
-                }
-            }
+            await SendChunksAsync(package.JobId, package.ZipPath, package.TotalBytes, "升级包已发送", token)
+                .ConfigureAwait(false);
 
             await SendAsync(new Envelope
             {
@@ -539,6 +554,449 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                 // 断线时 DisposeAsync 抢先释放了信号量。
             }
         }
+    }
+
+    /// <summary>
+    /// 单纯传送一个文件到从站：复用部署分块通道，但不走打包解压与任何前置/后置脚本。
+    /// 目标目录由主站指定；为空时从站使用自己的接收目录。
+    /// </summary>
+    public async Task<(bool Ok, string Message)> SendSingleFileAsync(SingleFileRequest request,
+        CancellationToken cancellationToken = default, IProgress<FileTransferProgress>? progress = null)
+    {
+        if (!_deployLock.Wait(0))
+        {
+            Detail = "已有传输任务正在执行，本次跳过";
+            return (false, "该从站正在执行其他传输任务，请稍后再试。");
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var token = linked.Token;
+        var resultSource = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _resultSource, resultSource);
+
+        try
+        {
+            ErrorMessage = null;
+            CurrentJobId = request.JobId;
+            Stage = SlaveStage.Transferring;
+            Progress = 0;
+            Detail = $"正在发送单文件 {request.FileName}…";
+            LastResultAt = null;
+
+            // 重试时先询问从站已收到多少字节，能从断点继续就不重发整个文件。
+            var resumeOffset = 0L;
+            if (request.AttemptResume)
+            {
+                Detail = "正在检查断点…";
+                resumeOffset = await ProbeResumeOffsetAsync(request, token).ConfigureAwait(false);
+            }
+
+            if (resumeOffset > 0)
+            {
+                Progress = request.TotalBytes <= 0
+                    ? 0
+                    : Math.Clamp(resumeOffset * 100.0 / request.TotalBytes, 0, 99.5);
+                Detail = $"从 {DeployPackage.FormatSize(resumeOffset)} 处续传…";
+            }
+
+            progress?.Report(new FileTransferProgress(
+                request.TotalBytes <= 0 ? 0 : Math.Clamp(Progress, 0, 99.5), Detail));
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.DeployBegin,
+                JobId = request.JobId,
+                FileName = request.FileName,
+                TotalBytes = request.TotalBytes,
+                Sha256 = request.Sha256,
+                SingleFile = true,
+                ResumeOffset = resumeOffset,
+                TargetPath = request.TargetDirectory,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, token).ConfigureAwait(false);
+
+            await SendChunksAsync(request.JobId, request.SourcePath, request.TotalBytes, "单文件已发送", token,
+                    resumeOffset, progress)
+                .ConfigureAwait(false);
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.DeployEnd,
+                JobId = request.JobId,
+                TotalBytes = request.TotalBytes
+            }, default, token).ConfigureAwait(false);
+
+            Progress = 100;
+            Stage = SlaveStage.Verifying;
+            Detail = "从站正在校验并保存文件…";
+            progress?.Report(new FileTransferProgress(100, Detail));
+
+            var result = await resultSource.Task
+                .WaitAsync(TimeSpan.FromMinutes(60), token)
+                .ConfigureAwait(false);
+
+            LastResultAt = DateTime.Now;
+            var message = string.IsNullOrWhiteSpace(result.Message) ? "单文件传送完成" : result.Message!;
+
+            if (result.Success)
+            {
+                Stage = SlaveStage.Completed;
+                Progress = 100;
+                Detail = message;
+                ErrorMessage = null;
+            }
+            else
+            {
+                Stage = SlaveStage.Failed;
+                Detail = "从站报告单文件传送失败";
+                ErrorMessage = message;
+            }
+
+            progress?.Report(new FileTransferProgress(result.Success ? 100 : 0, message));
+            return (result.Success, message);
+        }
+        catch (OperationCanceledException)
+        {
+            Stage = SlaveStage.Failed;
+            Detail = "单文件传送已中断";
+            ErrorMessage = "传送被取消或连接已断开。";
+            LastResultAt = DateTime.Now;
+            return (false, ErrorMessage);
+        }
+        catch (Exception ex)
+        {
+            Stage = SlaveStage.Failed;
+            Detail = "发送单文件时发生异常";
+            ErrorMessage = ex.Message;
+            LastResultAt = DateTime.Now;
+            return (false, ex.Message);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _resultSource, null);
+            try
+            {
+                _deployLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 断线时 DisposeAsync 抢先释放了信号量。
+            }
+        }
+    }
+
+    /// <summary>
+    /// 把本地文件夹压缩后发送到从站的目标目录：从站解压到“目标目录/文件夹名”下（合并覆盖，不删除）。
+    /// </summary>
+    public async Task<(bool Ok, string Message)> SendFolderAsync(string sourceDirectory, string folderName,
+        string? targetDirectory, IProgress<FileTransferProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!_deployLock.Wait(0))
+        {
+            Detail = "已有传输任务正在执行，本次跳过";
+            return (false, "该从站正在执行其他传输任务，请稍后再试。");
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var token = linked.Token;
+        var resultSource = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _resultSource, resultSource);
+
+        var jobId = Guid.NewGuid().ToString("N");
+        var zipPath = Path.Combine(TempPaths.EnsureSubDirectory("transfer"), jobId + ".zip");
+
+        try
+        {
+            progress?.Report(new FileTransferProgress(0, $"正在打包文件夹 {folderName}…"));
+            await Task.Run(() => FileSystemHelper.CreateZipFromDirectory(sourceDirectory, zipPath, token), token)
+                .ConfigureAwait(false);
+
+            var info = new FileInfo(zipPath);
+            var sha256 = await ComputeSha256Async(zipPath, token).ConfigureAwait(false);
+
+            ErrorMessage = null;
+            CurrentJobId = jobId;
+            Stage = SlaveStage.Transferring;
+            Progress = 0;
+            Detail = $"正在发送文件夹 {folderName}…";
+            LastResultAt = null;
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.DeployBegin,
+                JobId = jobId,
+                FileName = folderName,
+                TotalBytes = info.Length,
+                Sha256 = sha256,
+                DirectoryTransfer = true,
+                TargetPath = targetDirectory,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, token).ConfigureAwait(false);
+
+            await SendChunksAsync(jobId, zipPath, info.Length, "文件夹已发送", token, 0, progress)
+                .ConfigureAwait(false);
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.DeployEnd,
+                JobId = jobId,
+                TotalBytes = info.Length
+            }, default, token).ConfigureAwait(false);
+
+            Progress = 100;
+            Stage = SlaveStage.Extracting;
+            Detail = "从站正在解压文件夹…";
+            progress?.Report(new FileTransferProgress(100, Detail));
+
+            var result = await resultSource.Task
+                .WaitAsync(TimeSpan.FromMinutes(60), token)
+                .ConfigureAwait(false);
+
+            LastResultAt = DateTime.Now;
+            var message = string.IsNullOrWhiteSpace(result.Message) ? "文件夹传送完成" : result.Message!;
+
+            if (result.Success)
+            {
+                Stage = SlaveStage.Completed;
+                Progress = 100;
+                Detail = message;
+                ErrorMessage = null;
+            }
+            else
+            {
+                Stage = SlaveStage.Failed;
+                Detail = "从站报告文件夹传送失败";
+                ErrorMessage = message;
+            }
+
+            progress?.Report(new FileTransferProgress(result.Success ? 100 : 0, message));
+            return (result.Success, message);
+        }
+        catch (OperationCanceledException)
+        {
+            Stage = SlaveStage.Failed;
+            Detail = "文件夹传送已中断";
+            ErrorMessage = "传送被取消或连接已断开。";
+            LastResultAt = DateTime.Now;
+            progress?.Report(new FileTransferProgress(0, ErrorMessage!));
+            return (false, ErrorMessage);
+        }
+        catch (Exception ex)
+        {
+            Stage = SlaveStage.Failed;
+            Detail = "发送文件夹时发生异常";
+            ErrorMessage = ex.Message;
+            LastResultAt = DateTime.Now;
+            progress?.Report(new FileTransferProgress(0, ex.Message));
+            return (false, ex.Message);
+        }
+        finally
+        {
+            FileSystemHelper.TryDeleteFile(zipPath);
+            Interlocked.Exchange(ref _resultSource, null);
+            try
+            {
+                _deployLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 断线时 DisposeAsync 抢先释放了信号量。
+            }
+        }
+    }
+
+    private static async Task<string> ComputeSha256Async(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    /// <summary>询问从站该单文件任务已接收的字节数；无应答或异常时按 0 处理（完整重发）。</summary>
+    private async Task<long> ProbeResumeOffsetAsync(SingleFileRequest request, CancellationToken token)
+    {
+        var source = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _probeSource, source);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.SingleFileProbe,
+                JobId = request.JobId,
+                FileName = request.FileName,
+                TotalBytes = request.TotalBytes,
+                Sha256 = request.Sha256,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, token).ConfigureAwait(false);
+
+            var ack = await source.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            return Math.Clamp(ack.ResumeOffset, 0, request.TotalBytes);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return 0;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _probeSource, null);
+        }
+    }
+
+    /// <summary>从站对单文件续传探测的应答。</summary>
+    internal void HandleSingleFileProbeAck(Envelope message)
+    {
+        var source = Interlocked.CompareExchange(ref _probeSource, null, null);
+        source?.TrySetResult(message);
+    }
+
+    /// <summary>枚举从站目录；任何异常都转换成失败结果，供界面显示。</summary>
+    public async Task<DirectoryListing> ListDirectoryAsync(string? path,
+        CancellationToken cancellationToken = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var jobId = Guid.NewGuid().ToString("N");
+        var source = new TaskCompletionSource<DirectoryListing>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _listingSources[jobId] = source;
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.FsList,
+                JobId = jobId,
+                TargetPath = path,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, linked.Token).ConfigureAwait(false);
+
+            return await source.Task.WaitAsync(TimeSpan.FromSeconds(30), linked.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return new DirectoryListing(false, path ?? string.Empty, Array.Empty<FileEntryDto>(),
+                $"读取从站目录失败：{ex.Message}");
+        }
+        finally
+        {
+            _listingSources.TryRemove(jobId, out _);
+        }
+    }
+
+    /// <summary>从站返回的目录列表（条目在二进制负载中）。</summary>
+    internal void HandleRemoteListing(Envelope message, byte[] payload)
+    {
+        if (string.IsNullOrEmpty(message.JobId) ||
+            !_listingSources.TryRemove(message.JobId!, out var source))
+        {
+            return;
+        }
+
+        IReadOnlyList<FileEntryDto> entries = Array.Empty<FileEntryDto>();
+        if (payload.Length > 0)
+        {
+            try
+            {
+                entries = JsonSerializer.Deserialize<List<FileEntryDto>>(payload, ProtocolJson.Options)
+                          ?? new List<FileEntryDto>();
+            }
+            catch
+            {
+                entries = Array.Empty<FileEntryDto>();
+            }
+        }
+
+        source.TrySetResult(new DirectoryListing(
+            message.Success,
+            message.TargetPath ?? string.Empty,
+            entries,
+            message.Success ? null : message.Message ?? "从站返回了未知错误。"));
+    }
+
+    /// <summary>
+    /// 请求从站把文件/文件夹发送到主站本地目录；文件夹由从站压缩后传输，主站解压到“本地目录/文件夹名”。
+    /// </summary>
+    public async Task<(bool Ok, string Message)> PullAsync(string remotePath, bool isDirectory,
+        string localTargetDirectory, IProgress<FileTransferProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var jobId = Guid.NewGuid().ToString("N");
+        var context = new PullReceiveContext(jobId, localTargetDirectory, isDirectory, progress);
+
+        if (Interlocked.CompareExchange(ref _pullContext, context, null) is not null)
+        {
+            return (false, "已有下载任务正在执行，请稍后再试。");
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.FsPull,
+                JobId = jobId,
+                TargetPath = remotePath,
+                DirectoryTransfer = isDirectory,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, linked.Token).ConfigureAwait(false);
+
+            var result = await context.Result.Task
+                .WaitAsync(TimeSpan.FromMinutes(60), linked.Token)
+                .ConfigureAwait(false);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            context.Cancel();
+            return (false, "传输已取消。");
+        }
+        catch (Exception ex)
+        {
+            context.Cancel();
+            return (false, ex.Message);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pullContext, null, context);
+            await context.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    internal async Task HandleUploadBeginAsync(Envelope message)
+    {
+        var context = Volatile.Read(ref _pullContext);
+        if (context is null || !string.Equals(context.JobId, message.JobId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        await context.BeginAsync(message).ConfigureAwait(false);
+    }
+
+    internal Task HandleUploadChunkAsync(byte[] payload)
+    {
+        var context = Volatile.Read(ref _pullContext);
+        return context?.AppendAsync(payload) ?? Task.CompletedTask;
+    }
+
+    internal Task HandleUploadEndAsync(Envelope message)
+    {
+        var context = Volatile.Read(ref _pullContext);
+        if (context is null || !string.Equals(context.JobId, message.JobId, StringComparison.Ordinal))
+        {
+            return Task.CompletedTask;
+        }
+
+        // 解压/落盘可能耗时较久，放到后台执行，避免阻塞接收循环触发半开连接检测。
+        Interlocked.CompareExchange(ref _pullContext, null, context);
+        _ = Task.Run(() => context.CompleteAsync(message));
+        return Task.CompletedTask;
     }
 
     /// <summary>主站下发接收目录，并等待从站确认。</summary>
@@ -861,9 +1319,9 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                 Detail = message.Message ?? $"从站接收中 {percent:0}%";
                 break;
             case "verifying":
-                Stage = SlaveStage.Extracting;
-                Progress = 0;
-                Detail = message.Message ?? "从站正在校验压缩包…";
+                Stage = SlaveStage.Verifying;
+                Progress = Math.Max(Progress, percent);
+                Detail = message.Message ?? "从站正在校验…";
                 break;
             case "extracting":
                 Stage = SlaveStage.Extracting;
@@ -890,6 +1348,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         Detail = "连接已断开";
         var source = Interlocked.CompareExchange(ref _resultSource, null, null);
         source?.TrySetException(new IOException("与从站的连接已断开。"));
+        FailPendingTransfers();
         try
         {
             _lifetime.Cancel();
@@ -921,6 +1380,19 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         }
     }
 
+    private void FailPendingTransfers()
+    {
+        var pull = Interlocked.Exchange(ref _pullContext, null);
+        pull?.Fail("与从站的连接已断开。");
+
+        foreach (var listing in _listingSources)
+        {
+            listing.Value.TrySetException(new IOException("与从站的连接已断开。"));
+        }
+
+        _listingSources.Clear();
+    }
+
     public async ValueTask DisposeAsync()
     {
         try
@@ -931,6 +1403,8 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         {
             // 忽略。
         }
+
+        FailPendingTransfers();
 
         await _channel.DisposeAsync().ConfigureAwait(false);
         try
@@ -945,4 +1419,237 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         _lifetime.Dispose();
         _deployLock.Dispose();
     }
+}
+
+/// <summary>主站接收从站上传（下载到本机）时的临时文件与校验上下文。</summary>
+internal sealed class PullReceiveContext : IAsyncDisposable
+{
+    private readonly string _targetDirectory;
+    private readonly bool _isDirectory;
+    private readonly IProgress<FileTransferProgress>? _progress;
+    private readonly string _tempPath;
+    private FileStream? _stream;
+    private long _totalBytes;
+    private long _received;
+    private string? _sha256;
+    private string? _fileName;
+    private string? _rejectReason;
+    private bool _canceled;
+    private bool _saved;
+
+    public PullReceiveContext(string jobId, string targetDirectory, bool isDirectory,
+        IProgress<FileTransferProgress>? progress)
+    {
+        JobId = jobId;
+        _targetDirectory = targetDirectory;
+        _isDirectory = isDirectory;
+        _progress = progress;
+        _tempPath = Path.Combine(TempPaths.EnsureSubDirectory("incoming-upload"),
+            jobId + (isDirectory ? ".zip" : ".part"));
+    }
+
+    public string JobId { get; }
+
+    public TaskCompletionSource<(bool Ok, string Message)> Result { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task BeginAsync(Envelope message)
+    {
+        _totalBytes = message.TotalBytes;
+        _sha256 = message.Sha256;
+        _fileName = FileSystemHelper.SafeFileName(message.FileName, JobId);
+
+        try
+        {
+            if (string.IsNullOrWhiteSpace(_targetDirectory))
+            {
+                throw new InvalidOperationException("本地目标目录不可用。");
+            }
+
+            var parent = Path.GetDirectoryName(_tempPath);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            _stream = new FileStream(_tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            _progress?.Report(new FileTransferProgress(0, $"正在接收 {_fileName}…"));
+        }
+        catch (Exception ex)
+        {
+            _rejectReason = ex.Message;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public async Task AppendAsync(byte[] payload)
+    {
+        if (_stream is null || _canceled || _rejectReason is not null || payload.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _stream.WriteAsync(payload).ConfigureAwait(false);
+            _received += payload.Length;
+
+            var percent = _totalBytes <= 0 ? 0 : Math.Clamp(_received * 100.0 / _totalBytes, 0, 100);
+            _progress?.Report(new FileTransferProgress(percent,
+                $"已接收 {DeployPackage.FormatSize(_received)} / {DeployPackage.FormatSize(_totalBytes)}"));
+        }
+        catch (Exception ex)
+        {
+            _rejectReason = ex.Message;
+            Cancel();
+        }
+    }
+
+    public async Task CompleteAsync(Envelope message)
+    {
+        try
+        {
+            if (_stream is not null)
+            {
+                await _stream.FlushAsync().ConfigureAwait(false);
+                await _stream.DisposeAsync().ConfigureAwait(false);
+                _stream = null;
+            }
+
+            if (_canceled)
+            {
+                Result.TrySetResult((false, "传输已取消。"));
+                return;
+            }
+
+            if (!message.Success)
+            {
+                Result.TrySetResult((false, message.Message ?? "从站发送失败。"));
+                return;
+            }
+
+            if (_rejectReason is not null)
+            {
+                throw new InvalidOperationException(_rejectReason);
+            }
+
+            if (_totalBytes > 0 && _received != _totalBytes)
+            {
+                throw new InvalidDataException(
+                    $"接收大小不符：期望 {_totalBytes} 字节，实际接收 {_received} 字节。");
+            }
+
+            var actualHash = await ComputeSha256Async(_tempPath, CancellationToken.None).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(_sha256) &&
+                !string.Equals(actualHash, _sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"文件校验失败（期望 {_sha256}，实际 {actualHash}）。");
+            }
+
+            var root = FileSystemHelper.Normalize(_targetDirectory);
+            Directory.CreateDirectory(root);
+            var destination = Path.Combine(root, _fileName!);
+
+            if (_isDirectory)
+            {
+                _progress?.Report(new FileTransferProgress(100, "正在解压文件夹…"));
+                await Task.Run(() => FileSystemHelper.ExtractZipInto(_tempPath, destination,
+                        percent => _progress?.Report(new FileTransferProgress(percent, $"正在解压文件夹 {percent:0}%"))))
+                    .ConfigureAwait(false);
+                FileSystemHelper.TryDeleteFile(_tempPath);
+            }
+            else
+            {
+                var parent = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    Directory.CreateDirectory(parent);
+                }
+
+                File.Move(_tempPath, destination, overwrite: true);
+            }
+
+            _saved = true;
+            var resultMessage = _isDirectory
+                ? $"文件夹已保存：{destination}"
+                : $"文件已保存：{destination}";
+            _progress?.Report(new FileTransferProgress(100, resultMessage));
+            Result.TrySetResult((true, resultMessage));
+        }
+        catch (Exception ex)
+        {
+            _progress?.Report(new FileTransferProgress(0, ex.Message));
+            Result.TrySetResult((false, ex.Message));
+        }
+        finally
+        {
+            if (!_saved)
+            {
+                FileSystemHelper.TryDeleteFile(_tempPath);
+            }
+        }
+    }
+
+    public void Cancel() => _canceled = true;
+
+    private static async Task<string> ComputeSha256Async(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    public void Fail(string message)
+    {
+        _canceled = true;
+        try
+        {
+            _stream?.Dispose();
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        _stream = null;
+        Result.TrySetResult((false, message));
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (_stream is not null)
+            {
+                await _stream.DisposeAsync().ConfigureAwait(false);
+                _stream = null;
+            }
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        if (!_saved)
+        {
+            FileSystemHelper.TryDeleteFile(_tempPath);
+        }
+    }
+}
+
+/// <summary>一次单文件传送的快照；重试时复制并生成新的 JobId。</summary>
+public sealed record SingleFileRequest(
+    string SourcePath,
+    string FileName,
+    string? TargetDirectory,
+    long TotalBytes,
+    string Sha256)
+{
+    public string JobId { get; init; } = Guid.NewGuid().ToString("N");
+
+    /// <summary>true 表示这是重试：先探测从站已收字节数，尽量断点续传。</summary>
+    public bool AttemptResume { get; init; }
 }

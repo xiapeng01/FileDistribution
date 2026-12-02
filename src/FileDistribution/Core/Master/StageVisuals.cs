@@ -7,6 +7,7 @@ public static class StageVisuals
 {
     private static readonly Brush WaitingBrush = CreateBrush("#6B7280");
     private static readonly Brush TransferBrush = CreateBrush("#2563EB");
+    private static readonly Brush VerifyBrush = CreateBrush("#0891B2");
     private static readonly Brush ExtractBrush = CreateBrush("#D97706");
     private static readonly Brush SuccessBrush = CreateBrush("#16A34A");
     private static readonly Brush FailBrush = CreateBrush("#DC2626");
@@ -16,6 +17,7 @@ public static class StageVisuals
     {
         SlaveStage.Waiting => "等待命令",
         SlaveStage.Transferring => "传输中",
+        SlaveStage.Verifying => "校验中",
         SlaveStage.Extracting => "解压中",
         SlaveStage.Completed => "已完成",
         SlaveStage.Failed => "异常",
@@ -26,6 +28,7 @@ public static class StageVisuals
     {
         SlaveStage.Waiting => WaitingBrush,
         SlaveStage.Transferring => TransferBrush,
+        SlaveStage.Verifying => VerifyBrush,
         SlaveStage.Extracting => ExtractBrush,
         SlaveStage.Completed => SuccessBrush,
         SlaveStage.Failed => FailBrush,
