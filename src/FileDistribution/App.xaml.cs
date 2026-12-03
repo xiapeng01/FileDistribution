@@ -41,11 +41,31 @@ public partial class App : Application
         _settings = _settingsService.Load();
         var dialogs = new DialogService();
 
-        // 开机自启动参数与注册表保持一致（exe 移动/改名后自动修正登记路径）。
-        Common.AutoStartHelper.Apply(_settings.AutoStartOnBoot);
+        // 开机自启动登记与当前设置保持一致：
+        // 从站且开启“以管理员权限启动”时使用最高权限计划任务，避免登录时弹 UAC；
+        // 普通模式仍使用当前用户注册表 Run 键。
+        var adminAutoStart = _settings.Role == RunRole.Slave && _settings.RunAsAdmin;
+        var willElevateLater = adminAutoStart && _settings.AutoStartOnBoot && !ElevationHelper.IsElevated;
+        if (!Common.AutoStartHelper.Apply(_settings.AutoStartOnBoot, adminAutoStart, out var autoStartError) &&
+            !string.IsNullOrWhiteSpace(autoStartError) && !willElevateLater)
+        {
+            log.Warn($"同步开机自启动设置失败：{autoStartError}");
+        }
+
+        // 开机自启动标记：任务计划程序已按最高权限拉起本进程，此时不再做任何提权，
+        // 因此登录自启动过程中不会出现 UAC 弹窗。
+        var startedByAutoStart = e.Args.Any(arg =>
+            string.Equals(arg, Common.AutoStartHelper.AutoStartArgument, StringComparison.OrdinalIgnoreCase));
 
         // 从站且开启“以管理员权限启动”但当前未提权时，自动以管理员权限重启（UAC 确认）。
-        if (_settings.Role == RunRole.Slave && _settings.RunAsAdmin && !ElevationHelper.IsElevated)
+        if (startedByAutoStart)
+        {
+            if (!ElevationHelper.IsElevated)
+            {
+                log.Warn("开机自启动未取得管理员权限，本次以当前用户权限运行。");
+            }
+        }
+        else if (_settings.Role == RunRole.Slave && _settings.RunAsAdmin && !ElevationHelper.IsElevated)
         {
             if (ElevationHelper.TryStartElevated())
             {

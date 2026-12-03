@@ -36,6 +36,9 @@ public sealed class MasterViewModel : ObservableObject
     private bool _isSendingScripts;
     private string _statusMessage = "主站尚未启动";
     private string _packageInfo = "尚未生成分发包";
+    private string _quickScriptText = string.Empty;
+    private ScriptTargetOption? _selectedQuickScriptTarget;
+    private bool _isRunningQuickScript;
 
     public MasterViewModel(AppSettings settings, SettingsService settingsService, LogService log, IDialogService dialogs)
     {
@@ -71,6 +74,8 @@ public sealed class MasterViewModel : ObservableObject
         RemoveScriptCommand = new RelayCommand(RemoveScript);
         SendScriptCommand = new AsyncRelayCommand(SendScriptAsync);
         RunBatchCommand = new AsyncRelayCommand(RunBatchAsync);
+        RunQuickScriptCommand = new AsyncRelayCommand(RunQuickScriptAsync);
+        ClearQuickScriptResultsCommand = new RelayCommand(ClearQuickScriptResults);
         SendSingleFileCommand = new AsyncRelayCommand(SendSingleFileAsync);
         BrowseSingleFileTargetCommand = new RelayCommand(BrowseSingleFileTarget);
         ForceUpgradeAllCommand = new AsyncRelayCommand(ForceUpgradeAllAsync);
@@ -142,6 +147,12 @@ public sealed class MasterViewModel : ObservableObject
 
     public AsyncRelayCommand RunBatchCommand { get; }
 
+    /// <summary>执行「快速脚本」输入框中的多行 CMD 脚本，并等待每个从站回传结果。</summary>
+    public AsyncRelayCommand RunQuickScriptCommand { get; }
+
+    /// <summary>清空快速脚本的执行结果。</summary>
+    public RelayCommand ClearQuickScriptResultsCommand { get; }
+
     /// <summary>选择单文件传送目标：所有已连接从站或指定从站。</summary>
     public AsyncRelayCommand SendSingleFileCommand { get; }
 
@@ -150,6 +161,9 @@ public sealed class MasterViewModel : ObservableObject
     public ObservableCollection<ScriptItem> CommandScripts { get; } = new();
 
     public ObservableCollection<ScriptTargetOption> ScriptTargets { get; } = new();
+
+    /// <summary>快速脚本的目标下拉项（与脚本列表的目标下拉独立，互不影响）。</summary>
+    public ObservableCollection<ScriptTargetOption> QuickScriptTargets { get; } = new();
 
     public ObservableCollection<ScriptTargetOption> FileTargets { get; } = new();
 
@@ -170,6 +184,38 @@ public sealed class MasterViewModel : ObservableObject
         get => _isSendingScripts;
         private set => SetProperty(ref _isSendingScripts, value);
     }
+
+    /// <summary>快速脚本输入框内容（支持多行）。</summary>
+    public string QuickScriptText
+    {
+        get => _quickScriptText;
+        set => SetProperty(ref _quickScriptText, value);
+    }
+
+    /// <summary>快速脚本的目标从站（所有已连接从站或指定从站）。</summary>
+    public ScriptTargetOption? SelectedQuickScriptTarget
+    {
+        get => _selectedQuickScriptTarget;
+        set => SetProperty(ref _selectedQuickScriptTarget, value);
+    }
+
+    /// <summary>是否正在执行快速脚本。</summary>
+    public bool IsRunningQuickScript
+    {
+        get => _isRunningQuickScript;
+        private set => SetProperty(ref _isRunningQuickScript, value);
+    }
+
+    /// <summary>快速脚本的执行结果（每个从站一条）。</summary>
+    public ObservableCollection<QuickScriptResult> QuickScriptResults { get; } = new();
+
+    /// <summary>快速脚本结果区的标题文字。</summary>
+    public string QuickScriptResultText => QuickScriptResults.Count == 0
+        ? "暂无执行结果"
+        : $"{QuickScriptResults.Count} 个从站 · {QuickScriptResults.Count(r => r.Success)} 个成功";
+
+    /// <summary>是否显示快速脚本结果区。</summary>
+    public bool HasQuickScriptResults => QuickScriptResults.Count > 0;
 
     public string ScriptCountText => $"{CommandScripts.Count} 条脚本";
 
@@ -1027,6 +1073,7 @@ public sealed class MasterViewModel : ObservableObject
     private void RefreshScriptTargets()
     {
         var previous = SelectedScriptTarget?.Slave;
+        var previousQuick = SelectedQuickScriptTarget?.Slave;
 
         ScriptTargets.Clear();
         ScriptTargets.Add(new ScriptTargetOption("所有已连接从站", null));
@@ -1037,6 +1084,16 @@ public sealed class MasterViewModel : ObservableObject
 
         SelectedScriptTarget = ScriptTargets.FirstOrDefault(t => t.Slave is not null && t.Slave == previous)
                                ?? ScriptTargets[0];
+
+        QuickScriptTargets.Clear();
+        QuickScriptTargets.Add(new ScriptTargetOption("所有已连接从站", null));
+        foreach (var slave in Slaves)
+        {
+            QuickScriptTargets.Add(new ScriptTargetOption(slave.Name, slave));
+        }
+
+        SelectedQuickScriptTarget = QuickScriptTargets.FirstOrDefault(t => t.Slave is not null && t.Slave == previousQuick)
+                                    ?? QuickScriptTargets[0];
     }
 
     /// <summary>把单文件传送目标下拉框与当前在线从站保持同步。</summary>
@@ -1722,6 +1779,93 @@ public sealed class MasterViewModel : ObservableObject
                 await Task.Delay(TimeSpan.FromSeconds(intervalSeconds)).ConfigureAwait(true);
             }
         }
+    }
+
+    /// <summary>
+    /// 执行「快速脚本」输入框里的多行 CMD 脚本：逐个下发给目标从站并等待执行结果，
+    /// 结果（含标准输出、错误输出、退出码与执行身份）回显在结果面板，同时写入日志。
+    /// </summary>
+    private async Task RunQuickScriptAsync()
+    {
+        if (IsRunningQuickScript)
+        {
+            return;
+        }
+
+        var script = QuickScriptText;
+        if (string.IsNullOrWhiteSpace(script))
+        {
+            _dialogs.ShowError("无法执行", "请先填写要执行的 CMD 脚本内容。");
+            return;
+        }
+
+        var targets = SelectedQuickScriptTarget?.Slave is { } single
+            ? new List<SlaveConnection> { single }
+            : Slaves.ToList();
+
+        if (targets.Count == 0)
+        {
+            _dialogs.ShowError("没有可用的从站", "请等待从站连接后再执行。");
+            return;
+        }
+
+        IsRunningQuickScript = true;
+        QuickScriptResults.Clear();
+        NotifyQuickScriptResultChanged();
+
+        try
+        {
+            StatusMessage = $"正在向 {targets.Count} 个从站下发脚本…";
+            var failed = 0;
+
+            foreach (var slave in targets)
+            {
+                var started = DateTime.UtcNow;
+                var (ok, output) = await slave.RunCommandAsync(script).ConfigureAwait(true);
+                var elapsed = DateTime.UtcNow - started;
+
+                AddQuickScriptResult(new QuickScriptResult(slave.Name, ok, output, elapsed));
+
+                if (ok)
+                {
+                    _log.Success($"[{slave.Name}] CMD 脚本执行成功（{elapsed.TotalSeconds:0.0} 秒）：{output}");
+                }
+                else
+                {
+                    failed++;
+                    _log.Error($"[{slave.Name}] CMD 脚本执行失败（{elapsed.TotalSeconds:0.0} 秒）：{output}");
+                }
+            }
+
+            StatusMessage = failed == 0
+                ? "脚本执行完成，全部成功"
+                : $"脚本执行完成，{failed} 个从站执行失败";
+        }
+        finally
+        {
+            IsRunningQuickScript = false;
+        }
+    }
+
+    private void AddQuickScriptResult(QuickScriptResult result)
+    {
+        UiDispatcher.Post(() =>
+        {
+            QuickScriptResults.Add(result);
+            NotifyQuickScriptResultChanged();
+        });
+    }
+
+    private void NotifyQuickScriptResultChanged()
+    {
+        OnPropertyChanged(nameof(QuickScriptResultText));
+        OnPropertyChanged(nameof(HasQuickScriptResults));
+    }
+
+    private void ClearQuickScriptResults()
+    {
+        QuickScriptResults.Clear();
+        NotifyQuickScriptResultChanged();
     }
 
     private static string TruncateForDialog(string text)

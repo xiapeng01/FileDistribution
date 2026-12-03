@@ -1,20 +1,20 @@
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using FileDistribution.Common;
 
 namespace FileDistribution.Core.Deployment;
 
 /// <summary>
 /// 在从站上执行主站下发的批处理脚本：写入临时 .bat 后由 cmd 执行，
 /// 捕获退出码与输出，超时（默认 10 分钟）强制结束并视为失败。
+/// 脚本以从站进程为父进程，继承从站进程的访问令牌，
+/// 因此从站以管理员运行时脚本同样拥有管理员权限。
 /// </summary>
 public static class ScriptRunner
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(10);
     private const int MaxOutputChars = 4000;
-
-    /// <summary>UTF-8（无 BOM）：cmd 不识别批处理文件头的 BOM，会把 BOM 拼进第一条命令导致执行失败。</summary>
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     static ScriptRunner()
     {
@@ -34,7 +34,9 @@ public static class ScriptRunner
         var directory = TempPaths.Root;
         var batPath = Path.Combine(directory, $"script_{Guid.NewGuid():N}.bat");
 
-        var scriptText = NormalizeScript(script, out var encoding);
+        // 批处理文件必须以 cmd 实际使用的代码页写盘，否则 cmd 读取时字节偏移漂移，多行中文会整行乱码。
+        var encoding = CmdCodePage.GetEncoding(await CmdCodePage.ResolveAsync().ConfigureAwait(false));
+        var scriptText = NormalizeScript(script, encoding);
         await File.WriteAllTextAsync(batPath, scriptText, encoding, cancellationToken).ConfigureAwait(false);
 
         try
@@ -84,6 +86,9 @@ public static class ScriptRunner
             var error = await stderrTask.ConfigureAwait(false);
 
             var builder = new StringBuilder();
+            var identityLine = $"[执行身份] {IdentityHelper.Describe()}";
+            builder.AppendLine(identityLine);
+
             if (!string.IsNullOrWhiteSpace(output))
             {
                 builder.AppendLine("[输出]");
@@ -108,7 +113,10 @@ public static class ScriptRunner
             var text = builder.ToString().TrimEnd();
             if (text.Length > MaxOutputChars)
             {
-                text = "…" + text[^MaxOutputChars..];
+                // 头部保留执行身份行，尾部保留退出码等收尾信息。
+                var head = identityLine + Environment.NewLine;
+                var tail = text[^Math.Max(0, MaxOutputChars - head.Length)..];
+                text = head + "…（中间内容已省略）…" + tail;
             }
 
             return (!timedOut && process.ExitCode == 0, text.Length == 0 ? "（无输出）" : text);
@@ -122,35 +130,15 @@ public static class ScriptRunner
     /// <summary>
     /// 归一化脚本内容与写入编码：
     /// 1) 剥掉脚本开头的 BOM/零宽字符（cmd 会把它们拼进第一条命令，导致“不是内部或外部命令”）；
-    /// 2) UTF-8 写盘时不带 BOM；
-    /// 3) 使用 UTF-8 且脚本包含非 ASCII 字符时，自动在最前面加 "chcp 65001"，
-    ///    让 cmd 按 UTF-8 解析批处理，中文命令、路径与输出才不会乱码。
+    /// 2) 统一换行为 CRLF（cmd 按 CRLF 分行）；
+    /// 3) 按 cmd 实际使用的代码页写盘——文件编码必须与 cmd 的活动代码页一致，
+    ///    否则 cmd 读取时字节偏移漂移，多行脚本的中文会整行乱码。
+    ///    因此不再在批处理文件内插入 "chcp"（内嵌 chcp 会让 cmd 以另一种代码页重读文件，反而错位）。
     /// </summary>
-    private static string NormalizeScript(string script, out Encoding encoding)
+    private static string NormalizeScript(string script, Encoding encoding)
     {
         script = script.TrimStart('\uFEFF', '\u200B');
-
-        Encoding? consoleEncoding;
-        try
-        {
-            consoleEncoding = Console.OutputEncoding;
-        }
-        catch
-        {
-            consoleEncoding = null;
-        }
-
-        // 非 UTF-8（如中文系统的 OEM 936）时按控制台代码页写盘，cmd 可直接解析。
-        if (consoleEncoding is not null && consoleEncoding.CodePage != 65001)
-        {
-            encoding = consoleEncoding;
-            return script;
-        }
-
-        encoding = Utf8NoBom;
-        return script.Any(c => c > 127)
-            ? "@chcp 65001 >nul" + Environment.NewLine + script
-            : script;
+        return script.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
     }
 
     private static void TryKill(Process process)

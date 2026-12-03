@@ -14,6 +14,9 @@ public sealed class SettingsViewModel : ObservableObject
     private readonly LogService _log;
     private AppSettings _draft;
 
+    /// <summary>本次保存流程是否已经安排提权重启（避免重复拉起两个实例）。</summary>
+    private bool _elevateRelaunchScheduled;
+
     public SettingsViewModel(AppSettings settings, SettingsService settingsService, IDialogService dialogs,
         LogService log)
     {
@@ -284,7 +287,7 @@ public sealed class SettingsViewModel : ObservableObject
         }
     }
 
-    /// <summary>从站：开机自启动。保存时自动写入/移除当前用户注册表 Run 键。</summary>
+    /// <summary>从站：开机自启动。普通模式写注册表 Run 键；管理员模式写最高权限计划任务，登录时不再弹 UAC。</summary>
     public bool AutoStartOnBoot
     {
         get => _draft.AutoStartOnBoot;
@@ -312,6 +315,12 @@ public sealed class SettingsViewModel : ObservableObject
         }
 
         if (!Save())
+        {
+            return;
+        }
+
+        // 保存流程里可能已经安排了提权重启（例如同时开启了管理员开机自启动）。
+        if (_elevateRelaunchScheduled)
         {
             return;
         }
@@ -417,20 +426,56 @@ public sealed class SettingsViewModel : ObservableObject
             return false;
         }
 
-        // 开机自启动：参数变化时立即同步注册表 Run 键。
-        if (AutoStartHelper.Apply(_settings.AutoStartOnBoot))
+        // 开机自启动：普通模式用注册表 Run 键；从站管理员模式用最高权限计划任务，登录时不再弹 UAC。
+        var adminAutoStart = _settings.Role == RunRole.Slave && _settings.RunAsAdmin;
+        if (adminAutoStart && _settings.AutoStartOnBoot && !ElevationHelper.IsElevated)
         {
+            // 最高权限计划任务只能由提权进程创建：参数已保存，这里立即询问是否提权重启。
+            _log.Info("管理员自启动需要提权，将在以管理员权限重启后创建自动启动任务。");
+            _log.Success("设置已保存，正在应用…");
+            Applied?.Invoke();
+            TryRelaunchElevatedForAutoStart();
+            return true;
+        }
+
+        if (AutoStartHelper.Apply(_settings.AutoStartOnBoot, adminAutoStart, out var autoStartError))
+        {
+            var mode = adminAutoStart ? "管理员计划任务（登录时不再弹 UAC）" : "当前用户注册表 Run 键";
             _log.Info(_settings.AutoStartOnBoot
-                ? "已设置开机自启动（当前用户注册表 Run 键）。"
+                ? $"已设置开机自启动（{mode}）。"
                 : "已取消开机自启动。");
         }
         else
         {
-            _log.Warn("开机自启动设置失败：注册表不可写。");
+            _log.Warn($"开机自启动设置失败：{autoStartError}");
         }
 
         _log.Success("设置已保存，正在应用…");
         Applied?.Invoke();
+        return true;
+    }
+
+    /// <summary>管理员开机自启动需要提权：询问用户是否立即以管理员权限重启（重启后自动创建计划任务）。</summary>
+    private bool TryRelaunchElevatedForAutoStart()
+    {
+        var agreed = _dialogs.Confirm("以管理员权限重启",
+            "管理员开机自启动需要以管理员权限创建自动启动任务。\n\n" +
+            "是否立即以管理员权限重启应用？\n" +
+            "（选择“否”则本次不创建自动启动任务，下次以管理员权限启动本程序时自动补建）");
+
+        if (!agreed)
+        {
+            return false;
+        }
+
+        if (!ElevationHelper.RelaunchAsAdmin())
+        {
+            _dialogs.ShowError("重启失败",
+                "未能以管理员权限启动新实例；开机自启动任务将在下次以管理员权限启动本程序时创建。");
+            return false;
+        }
+
+        _elevateRelaunchScheduled = true;
         return true;
     }
 

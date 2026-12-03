@@ -43,6 +43,12 @@ public sealed class SlaveAgent : IAsyncDisposable
     /// <summary>客户端类型标识，随握手上报主站：gui（图形界面，默认）/ console（控制台）。</summary>
     public string ClientType { get; set; } = "gui";
 
+    /// <summary>
+    /// 升级后拉起新版本进程时附加的命令行参数；宿主可为控制台从站设置恢复参数。
+    /// 原始启动参数始终保留，这里只追加宿主需要的额外参数。
+    /// </summary>
+    public IReadOnlyList<string> UpgradeRestartArguments { get; set; } = Array.Empty<string>();
+
     public bool IsConnected { get; private set; }
 
     /// <summary>是否被主站主动剔除。被剔除后从站不应立即重连。</summary>
@@ -869,12 +875,26 @@ public sealed class SlaveAgent : IAsyncDisposable
             }
 
             // 拉起新版本进程（新主程序已就位，旧进程在宿主退出前仍短暂共存）。
+            // 保留原始启动参数（如控制台从站的 --auto），再追加宿主设置的恢复参数，
+            // 避免升级重启后退回交互模式。
             var newExe = Path.Combine(appDir, exeName);
-            Process.Start(new ProcessStartInfo(newExe)
+            var startInfo = new ProcessStartInfo(newExe)
             {
                 UseShellExecute = true,
                 WorkingDirectory = appDir
-            });
+            };
+            var restartArgs = Environment.GetCommandLineArgs()
+                .Skip(1)
+                .Concat(UpgradeRestartArguments)
+                .Where(arg => !string.IsNullOrWhiteSpace(arg))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            foreach (var arg in restartArgs)
+            {
+                startInfo.ArgumentList.Add(arg);
+            }
+
+            Process.Start(startInfo);
             _log.Success("升级文件替换完成，新版本进程已启动。");
 
             const string message = "升级文件已替换完成，从站即将重启上线。";
@@ -1409,10 +1429,11 @@ public sealed class SlaveAgent : IAsyncDisposable
             _ => "前置脚本"
         };
         var script = message.ScriptContent ?? string.Empty;
+        var jobId = message.JobId;
 
         if (string.IsNullOrWhiteSpace(script))
         {
-            await SendScriptResultAsync(stage, true, $"{stageName}为空，已跳过。").ConfigureAwait(false);
+            await SendScriptResultAsync(stage, true, $"{stageName}为空，已跳过。", jobId).ConfigureAwait(false);
             return;
         }
 
@@ -1438,7 +1459,7 @@ public sealed class SlaveAgent : IAsyncDisposable
                         _log.Error($"主站下发的{stageName}执行失败：{cmdOutput}");
                     }
 
-                    await SendScriptResultAsync(stage, cmdOk, cmdOutput).ConfigureAwait(false);
+                    await SendScriptResultAsync(stage, cmdOk, cmdOutput, jobId).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1447,7 +1468,7 @@ public sealed class SlaveAgent : IAsyncDisposable
                 catch (Exception ex)
                 {
                     _log.Error($"主站下发的{stageName}执行异常：{ex.Message}");
-                    await SendScriptResultAsync(stage, false, $"执行异常：{ex.Message}").ConfigureAwait(false);
+                    await SendScriptResultAsync(stage, false, $"执行异常：{ex.Message}", jobId).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1970,7 +1991,7 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
     }
 
-    private async Task SendScriptResultAsync(string stage, bool success, string output)
+    private async Task SendScriptResultAsync(string stage, bool success, string output, string? jobId = null)
     {
         if (_channel is null || !IsConnected)
         {
@@ -1983,6 +2004,8 @@ public sealed class SlaveAgent : IAsyncDisposable
             {
                 Type = MessageTypes.ScriptResult,
                 Stage = stage,
+                // 回传请求的 JobId：主站据此把结果交给对应的等待方，避免多条脚本并发时串台。
+                JobId = jobId,
                 Success = success,
                 Message = output
             }).ConfigureAwait(false);

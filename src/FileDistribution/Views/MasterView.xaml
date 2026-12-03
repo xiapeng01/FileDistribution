@@ -187,6 +187,90 @@
                 </StackPanel>
             </Border>
 
+            <!-- 快速执行 CMD 脚本：多行脚本 → 指定从站/全部从站 → 等待并回显结果 -->
+            <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="快速执行 CMD 脚本" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="把一段 CMD 脚本下发给指定从站或所有已连接从站执行，等待执行完成并回显标准输出、错误输出与退出码。脚本以从站进程的身份运行：从站以管理员权限运行时，脚本同样拥有管理员权限。"
+                               Style="{StaticResource Caption}" Margin="0,4,0,12" TextWrapping="Wrap" />
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="目标从站" Foreground="#374151" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" Width="220" HorizontalAlignment="Left" Margin="8,0,0,0"
+                                  ItemsSource="{Binding QuickScriptTargets}"
+                                  SelectedItem="{Binding SelectedQuickScriptTarget, Mode=TwoWay}"
+                                  VerticalContentAlignment="Center" />
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding QuickScriptResultText}"
+                                       Style="{StaticResource Caption}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                            <TextBlock Text="正在执行，请稍候…"
+                                       Foreground="{StaticResource Warning}" FontSize="12"
+                                       Margin="12,0,0,0" VerticalAlignment="Center"
+                                       Visibility="{Binding IsRunningQuickScript, Converter={StaticResource BoolToVisibility}}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="3" Orientation="Horizontal">
+                            <Button Content="清空结果" Style="{StaticResource SecondaryButton}"
+                                    Padding="14,6" Margin="0,0,8,0"
+                                    Command="{Binding ClearQuickScriptResultsCommand}" />
+                            <Button Content="执行脚本" Style="{StaticResource PrimaryButton}"
+                                    Padding="16,6"
+                                    Command="{Binding RunQuickScriptCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBox Style="{StaticResource MultiLineInputBox}" Height="110"
+                             TextWrapping="NoWrap"
+                             Margin="0,12,0,0"
+                             FontFamily="Consolas, Courier New"
+                             ToolTip="支持多行 CMD 脚本；空行与注释（REM）会被原样发送到从站执行"
+                             Text="{Binding QuickScriptText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <ItemsControl ItemsSource="{Binding QuickScriptResults}" Margin="0,12,0,0">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{StaticResource SoftBackground}"
+                                        BorderBrush="{StaticResource BorderLight}" BorderThickness="1"
+                                        CornerRadius="8" Padding="12,9" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="{Binding SlaveName}" FontWeight="SemiBold"
+                                                       VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding ResultText}" FontSize="12"
+                                                       Margin="8,0,0,0" VerticalAlignment="Center">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="#DC2626" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Success}" Value="True">
+                                                                <Setter Property="Foreground" Value="#16A34A" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                            <TextBlock Text="{Binding ElapsedText}" Style="{StaticResource Caption}"
+                                                       Margin="8,0,0,0" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <TextBox Text="{Binding Output, Mode=OneWay}" IsReadOnly="True"
+                                                 Background="Transparent" BorderThickness="0"
+                                                 Margin="0,6,0,0" MinHeight="20" AcceptsReturn="True"
+                                                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                                 FontFamily="Consolas, Courier New" FontSize="12"
+                                                 Foreground="#374151" />
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
+
             <!-- CMD 脚本下发（可折叠） -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,12">
                 <Expander IsExpanded="False">
@@ -246,7 +330,7 @@
                                 </Style.Triggers>
                             </Style>
                         </StackPanel.Style>
-                        <TextBlock Text="把一行 CMD 脚本下发给目标从站执行；「发送」等待执行结果，「批量发送全部」一发即忘地按顺序逐条发出，每条发出后等待该条的间隔再发下一条，执行结果在日志面板中回报。"
+                        <TextBlock Text="把一段 CMD 脚本下发给目标从站执行（每条脚本可含多行）；「发送」等待执行结果，「批量发送全部」一发即忘地按顺序逐条发出，每条发出后等待该条的间隔再发下一条，执行结果在日志面板中回报。脚本以从站进程的身份运行，从站以管理员权限运行时脚本同样拥有管理员权限。"
                                    Style="{StaticResource Caption}" Margin="0,0,0,12" TextWrapping="Wrap" />
 
                     <Grid Margin="0,0,0,12">
@@ -282,8 +366,11 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
 
-                                        <TextBox Grid.Row="0" Grid.Column="0" Style="{StaticResource InputBox}"
-                                                 VerticalAlignment="Center"
+                                        <TextBox Grid.Row="0" Grid.Column="0" Style="{StaticResource MultiLineInputBox}"
+                                                 VerticalAlignment="Center" MinHeight="34" MaxHeight="120"
+                                                 TextWrapping="Wrap"
+                                                 FontFamily="Consolas, Courier New"
+                                                 ToolTip="可输入多行 CMD 脚本，回车换行"
                                                  Text="{Binding Text, UpdateSourceTrigger=PropertyChanged}" />
 
                                         <Border Grid.Row="0" Grid.Column="1" Background="{StaticResource AppBackground}"

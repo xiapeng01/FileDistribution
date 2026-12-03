@@ -96,7 +96,7 @@
                                 Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
                         <CheckBox Content="以管理员权限启动" Style="{StaticResource ThemeCheckBox}" IsChecked="{Binding RunAsAdmin}"
                                   VerticalAlignment="Center" FontSize="13" />
-                        <TextBlock Text="开启后，应用以从站方式启动时会自动请求管理员权限（UAC 确认）；以当前用户权限运行时不受影响。"
+                        <TextBlock Text="开启后，应用以从站方式手动启动时会自动请求管理员权限（UAC 确认）；若同时开启开机自启动，则改由最高权限计划任务启动，登录时不再弹 UAC。"
                                    Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"
                                    TextWrapping="Wrap" />
                     </StackPanel>
@@ -105,7 +105,7 @@
                                 Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
                         <CheckBox Content="开机自启动" Style="{StaticResource ThemeCheckBox}" IsChecked="{Binding AutoStartOnBoot}"
                                   VerticalAlignment="Center" FontSize="13" />
-                        <TextBlock Text="开启后写入当前用户注册表 Run 键，系统登录时自动以从站身份启动本程序（启动后最小化到托盘）；保存设置后立即生效，取消勾选并保存即移除。"
+                        <TextBlock Text="普通模式写入当前用户注册表 Run 键；若同时开启“以管理员权限启动”，则改用最高权限计划任务，登录时自动以从站身份启动且不再弹 UAC（启动后最小化到托盘）。保存设置后立即生效，取消勾选并保存即移除。"
                                    Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"
                                    TextWrapping="Wrap" />
                     </StackPanel>

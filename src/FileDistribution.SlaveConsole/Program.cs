@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using FileDistribution.Common;
 using FileDistribution.Core;
 using FileDistribution.Core.Deployment;
@@ -16,11 +17,17 @@ namespace FileDistribution.SlaveConsole;
 /// 仅一个主站自动连接，多个主站倒计时 20 秒人工选择（超时连第一个）；断开后定时自动重连并打印提示。
 /// --auto：静默模式——跳过全部人工输入，自动连接扫描到的第一个主站；
 /// 接收目录以主站下发的为准，主站未下发时回退程序目录下的 tmp；被主站移出后自动重新扫描（适合计划任务/服务运行）。
+/// --resume-upgrade：升级重启内部参数——跳过输入，直接重连升级前保存的主站；恢复信息失效时退回自动扫描。
+/// --admin：以管理员权限运行（触发 UAC 提权重启）；提权后主站下发的脚本以管理员权限执行。
 /// </summary>
 internal static class Program
 {
     private const int DefaultTcpPort = 5177;
     private const int DefaultDiscoveryPort = 5178;
+    private const string ResumeArgument = "--resume-upgrade";
+    private const string AdminArgument = "--admin";
+    private const string ResumeFileName = "upgrade-resume.json";
+    private const int ResumeMaxFailures = 3;
     private const int ManualChoiceSeconds = 20;
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(4);
@@ -30,13 +37,50 @@ internal static class Program
     private static TaskCompletionSource<string> _disconnectSignal = CreateSignal();
     private static SlaveAgent? _activeAgent;
     private static bool _autoStart;
+    private static bool _resumeUpgrade;
     private static string? _lastDiscoverySummary;
+
+    /// <summary>升级重启恢复信息；只在 --resume-upgrade 时读取一次，读取后立即删除。</summary>
+    private sealed class UpgradeResumeState
+    {
+        public string MasterId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Host { get; set; } = string.Empty;
+        public int Port { get; set; }
+        public string MachineName { get; set; } = string.Empty;
+        public int SlaveCount { get; set; }
+        public int QuicPort { get; set; }
+        public string? QuicThumbprint { get; set; }
+        public List<string> Hosts { get; set; } = new();
+        public string TargetDirectory { get; set; } = string.Empty;
+        public DateTime SavedAtUtc { get; set; }
+    }
 
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
         _autoStart = args.Any(arg => arg.Equals("--auto", StringComparison.OrdinalIgnoreCase));
+        _resumeUpgrade = args.Any(arg => arg.Equals(ResumeArgument, StringComparison.OrdinalIgnoreCase));
+        if (_resumeUpgrade)
+        {
+            // 升级重启属于无人值守恢复：跳过全部输入，直接重连升级前的主站。
+            _autoStart = true;
+        }
+
+        // --admin：以管理员权限运行。脚本由本进程派生的 cmd.exe 执行，会继承本进程的访问令牌，
+        // 因此从站提权后主站下发的脚本即拥有管理员权限。已是管理员时直接继续运行。
+        if (args.Any(arg => arg.Equals(AdminArgument, StringComparison.OrdinalIgnoreCase)) &&
+            !IdentityHelper.IsAdministrator)
+        {
+            Write("正在请求管理员权限（请在 UAC 弹窗中允许）…");
+            if (IdentityHelper.TryRelaunchElevated())
+            {
+                return 0;
+            }
+
+            Write("未能取得管理员权限，将以当前权限继续运行；主站下发的脚本也不会拥有管理员权限。");
+        }
 
         // 清理上次运行残留在 exe 目录 tmp 下的过期临时文件。
         TempPaths.CleanStale();
@@ -63,20 +107,52 @@ internal static class Program
         Console.WriteLine();
 
         MasterBeacon? lastBeacon = null;
-        while (true)
+        if (_resumeUpgrade)
         {
-            MasterBeacon beacon;
+            lastBeacon = TryLoadUpgradeResume(out var savedTargetDirectory);
+            if (!string.IsNullOrWhiteSpace(savedTargetDirectory))
+            {
+                targetDirectory = savedTargetDirectory;
+            }
+
             if (lastBeacon is not null)
             {
-                // 断线后进入重连流程：只尝试刚才的主站。
-                Write($"连接已断开，{ReconnectDelay.TotalSeconds:0} 秒后自动重连 {lastBeacon.Host}:{lastBeacon.Port}…");
+                Write($"升级重启完成，跳过参数输入；恢复记录为 {lastBeacon.Host}:{lastBeacon.Port}，正在从记录的地址中择优重连…");
+            }
+            else
+            {
+                Write("升级恢复信息无效或已过期，转入自动扫描…");
+            }
+        }
+
+        var reconnectFailures = 0;
+        while (true)
+        {
+            MasterBeacon? beacon = null;
+            if (lastBeacon is not null)
+            {
+                // 断线后进入重连流程：优先只尝试刚才的主站，但使用恢复信息中的全部地址择优连接。
+                Write($"连接已断开，{ReconnectDelay.TotalSeconds:0} 秒后重连原主站（恢复记录 {lastBeacon.Host}:{lastBeacon.Port}）…");
                 await Task.Delay(ReconnectDelay).ConfigureAwait(false);
 
                 while (true)
                 {
-                    Write($"正在重连 {lastBeacon.Host}:{lastBeacon.Port}…");
-                    if (await TryConnectAsync(lastBeacon, clientName, targetDirectory, log).ConfigureAwait(false))
+                    var ranked = await RankMastersAsync(new[] { lastBeacon }).ConfigureAwait(false);
+                    var target = ranked.FirstOrDefault(c => c.CanConnect)?.Beacon ?? lastBeacon;
+                    Write($"正在重连 {target.Host}:{target.Port}…");
+                    if (await TryConnectAsync(target, clientName, targetDirectory, log).ConfigureAwait(false))
                     {
+                        beacon = target;
+                        reconnectFailures = 0;
+                        break;
+                    }
+
+                    reconnectFailures++;
+                    if (_resumeUpgrade && reconnectFailures >= ResumeMaxFailures)
+                    {
+                        Write($"升级后连续 {ResumeMaxFailures} 次重连失败，转入自动扫描主站…");
+                        _resumeUpgrade = false;
+                        lastBeacon = null;
                         break;
                     }
 
@@ -84,7 +160,10 @@ internal static class Program
                     await Task.Delay(ReconnectDelay).ConfigureAwait(false);
                 }
 
-                beacon = lastBeacon;
+                if (beacon is null)
+                {
+                    continue;
+                }
             }
             else
             {
@@ -147,9 +226,10 @@ internal static class Program
     /// <summary>交互模式启动时的用法提示。</summary>
     private static void WriteUsage()
     {
-        Console.WriteLine("用法：FileDistribution.SlaveConsole [--auto]");
+        Console.WriteLine("用法：FileDistribution.SlaveConsole [--auto] [--admin]");
         Console.WriteLine("  --auto  静默启动：跳过全部人工输入，自动连接扫描到的第一个主站；");
         Console.WriteLine("          接收目录以主站下发的为准，主站未下发时使用程序目录下的 tmp。");
+        Console.WriteLine("  --admin 以管理员权限启动（弹出 UAC）；主站下发的脚本随之以管理员权限执行。");
         Console.WriteLine();
     }
 
@@ -449,6 +529,90 @@ internal static class Program
         }
     }
 
+    /// <summary>保存最近一次成功连接的主站，供升级重启后的 --resume-upgrade 流程使用。</summary>
+    private static void SaveUpgradeResume(MasterBeacon beacon, string targetDirectory)
+    {
+        try
+        {
+            var state = new UpgradeResumeState
+            {
+                MasterId = beacon.MasterId,
+                Name = beacon.Name,
+                Host = beacon.Host,
+                Port = beacon.Port,
+                MachineName = beacon.MachineName,
+                SlaveCount = beacon.SlaveCount,
+                QuicPort = beacon.QuicPort,
+                QuicThumbprint = beacon.QuicThumbprint,
+                Hosts = beacon.Hosts?.ToList() ?? [],
+                TargetDirectory = targetDirectory ?? string.Empty,
+                SavedAtUtc = DateTime.UtcNow
+            };
+
+            var path = Path.Combine(AppContext.BaseDirectory, ResumeFileName);
+            File.WriteAllText(path, JsonSerializer.Serialize(state));
+        }
+        catch
+        {
+            // 恢复信息只是增强体验，保存失败不影响正常连接。
+        }
+    }
+
+    /// <summary>读取并删除升级恢复信息；超过 10 分钟视为过期。</summary>
+    private static MasterBeacon? TryLoadUpgradeResume(out string targetDirectory)
+    {
+        targetDirectory = string.Empty;
+        var path = Path.Combine(AppContext.BaseDirectory, ResumeFileName);
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var state = JsonSerializer.Deserialize<UpgradeResumeState>(File.ReadAllText(path),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (state is null || string.IsNullOrWhiteSpace(state.Host) || state.Port is <= 0 or > 65535 ||
+                DateTime.UtcNow - state.SavedAtUtc > TimeSpan.FromMinutes(10))
+            {
+                return null;
+            }
+
+            targetDirectory = state.TargetDirectory ?? string.Empty;
+            return new MasterBeacon
+            {
+                MasterId = state.MasterId,
+                Name = state.Name,
+                Host = state.Host,
+                Port = state.Port,
+                MachineName = state.MachineName,
+                SlaveCount = state.SlaveCount,
+                QuicPort = state.QuicPort,
+                QuicThumbprint = state.QuicThumbprint,
+                Hosts = state.Hosts ?? [],
+                LastSeen = DateTime.Now
+            };
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+                // 删除失败时下次恢复会因过期自动忽略。
+            }
+        }
+    }
+
     private sealed record MasterCandidate(MasterBeacon Beacon, bool TcpReachable, bool QuicAvailable, bool CanConnect);
 
     /// <summary>
@@ -573,7 +737,12 @@ internal static class Program
     {
         _disconnectSignal = CreateSignal();
 
-        var agent = new SlaveAgent(log) { TargetDirectory = targetDirectory, ClientType = "console" };
+        var agent = new SlaveAgent(log)
+        {
+            TargetDirectory = targetDirectory,
+            ClientType = "console",
+            UpgradeRestartArguments = [ResumeArgument]
+        };
         _activeAgent = agent;
         agent.StageChanged += (stage, percent, detail) =>
             Write($"[阶段] {stage} {percent,3:0}% {detail}");
@@ -620,6 +789,7 @@ internal static class Program
         }
 
         Write($"已连接主站：{agent.MasterName}（{agent.MasterHost}:{agent.MasterPort}），等待分发…");
+        SaveUpgradeResume(beacon, targetDirectory);
 
         // 未指定接收目录时，先给主站下发默认目录留出时间；主站也没有默认目录则回退到本地 tmp 临时目录。
         if (string.IsNullOrWhiteSpace(agent.TargetDirectory))

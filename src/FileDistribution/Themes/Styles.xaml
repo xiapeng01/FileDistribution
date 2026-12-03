@@ -468,6 +468,33 @@
         </Setter>
     </Style>
 
+    <!-- 多行输入框：内容从左上角开始，与外框保持内边距。
+         InputBox 的模板把 PART_ContentHost 固定为垂直居中，多行时会与预期不符，故单独定义。 -->
+    <Style x:Key="MultiLineInputBox" TargetType="TextBox" BasedOn="{StaticResource InputBox}">
+        <Setter Property="Padding" Value="10,8" />
+        <Setter Property="VerticalContentAlignment" Value="Top" />
+        <Setter Property="HorizontalContentAlignment" Value="Left" />
+        <Setter Property="AcceptsReturn" Value="True" />
+        <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TextBox">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="6">
+                        <!-- 内容铺满可视区（滚动条贴边），文本自身带内边距，从左上角开始。 -->
+                        <ScrollViewer x:Name="PART_ContentHost"
+                                      VerticalAlignment="Stretch"
+                                      Padding="{TemplateBinding Padding}"
+                                      HorizontalScrollBarVisibility="{TemplateBinding HorizontalScrollBarVisibility}"
+                                      VerticalScrollBarVisibility="{TemplateBinding VerticalScrollBarVisibility}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style x:Key="SlimProgress" TargetType="ProgressBar">
         <Setter Property="Height" Value="8" />
         <Setter Property="Foreground" Value="{StaticResource Accent}" />

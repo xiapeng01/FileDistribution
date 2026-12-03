@@ -47,6 +47,14 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     private TaskCompletionSource<Envelope>? _batchAckSource;
     private TaskCompletionSource<IReadOnlyList<FilePlaceDto>>? _placesSource;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<Envelope>> _scriptResultSources = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// CMD 脚本（stage="cmd"）的等待队列：按下发顺序排队，
+    /// 新从站按 JobId 精确匹配，旧从站不回报 JobId 时按先进先出顺序取走最早的一条。
+    /// 这样批量（一发即忘）与等待型脚本不会互相取走对方的结果。
+    /// </summary>
+    private readonly object _cmdWaiterLock = new();
+    private readonly List<(string Id, TaskCompletionSource<Envelope>? Source)> _cmdWaiters = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<DirectoryListing>> _listingSources = new(StringComparer.Ordinal);
     private PullReceiveContext? _pullContext;
     private SlaveStage _stage = SlaveStage.Waiting;
@@ -1338,13 +1346,27 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     /// </summary>
     public async Task SendCommandAsync(string script, CancellationToken cancellationToken = default)
     {
-        await SendAsync(new Envelope
+        var id = Guid.NewGuid().ToString("N");
+
+        // 进入队列再下发：旧从站不回报 JobId 时，结果按下发顺序返回给最早的一条等待项。
+        EnqueueCmdWaiter(id, null);
+
+        try
         {
-            Type = MessageTypes.RunScript,
-            Stage = "cmd",
-            ScriptContent = script,
-            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        }, default, cancellationToken).ConfigureAwait(false);
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.RunScript,
+                Stage = "cmd",
+                JobId = id,
+                ScriptContent = script,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            RemoveCmdWaiter(id);
+            throw;
+        }
     }
 
     /// <summary>
@@ -1358,7 +1380,8 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
 
         // 先注册等待器再下发，避免从站回包过快时结果被丢弃导致一直等待。
         var source = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _scriptResultSources["cmd"] = source;
+        var id = Guid.NewGuid().ToString("N");
+        EnqueueCmdWaiter(id, source);
 
         try
         {
@@ -1366,6 +1389,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
             {
                 Type = MessageTypes.RunScript,
                 Stage = "cmd",
+                JobId = id,
                 ScriptContent = script,
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             }, default, linked.Token).ConfigureAwait(false);
@@ -1380,7 +1404,64 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         }
         finally
         {
-            _scriptResultSources.TryRemove("cmd", out _);
+            RemoveCmdWaiter(id);
+        }
+    }
+
+    /// <summary>登记一条 CMD 脚本等待项；source 为 null 表示一发即忘（只排队占位）。</summary>
+    private void EnqueueCmdWaiter(string id, TaskCompletionSource<Envelope>? source)
+    {
+        lock (_cmdWaiterLock)
+        {
+            _cmdWaiters.Add((id, source));
+        }
+    }
+
+    /// <summary>移除一条 CMD 脚本等待项（超时、失败或已处理）。</summary>
+    private void RemoveCmdWaiter(string id)
+    {
+        lock (_cmdWaiterLock)
+        {
+            var index = _cmdWaiters.FindIndex(w => w.Id == id);
+            if (index >= 0)
+            {
+                _cmdWaiters.RemoveAt(index);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 取走一条与回报结果对应的等待项：新从站按 JobId 精确匹配，
+    /// 旧从站不回报 JobId 时按下发顺序取最早的一条。
+    /// </summary>
+    private bool TryTakeCmdWaiter(Envelope message, out TaskCompletionSource<Envelope>? source)
+    {
+        lock (_cmdWaiterLock)
+        {
+            var id = message.JobId;
+            if (!string.IsNullOrEmpty(id))
+            {
+                var index = _cmdWaiters.FindIndex(w => w.Id == id);
+                if (index < 0)
+                {
+                    source = null;
+                    return false;
+                }
+
+                source = _cmdWaiters[index].Source;
+                _cmdWaiters.RemoveAt(index);
+                return true;
+            }
+
+            if (_cmdWaiters.Count == 0)
+            {
+                source = null;
+                return false;
+            }
+
+            source = _cmdWaiters[0].Source;
+            _cmdWaiters.RemoveAt(0);
+            return true;
         }
     }
 
@@ -1541,14 +1622,25 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
             DeployStageFinished?.Invoke(this, stageName, message.Success, output);
         }
 
+        if (stage == "cmd")
+        {
+            // CMD 脚本单独走等待队列：等待型请求取走自己的等待器，一发即忘的走广播通道。
+            if (TryTakeCmdWaiter(message, out var cmdSource) && cmdSource is not null)
+            {
+                cmdSource.TrySetResult(message);
+            }
+            else
+            {
+                // 一发即忘的批量脚本：没有等待器，直接把结果广播出去。
+                CommandFinished?.Invoke(this, message.Success, output);
+            }
+
+            return;
+        }
+
         if (_scriptResultSources.TryRemove(stage, out var source))
         {
             source.TrySetResult(message);
-        }
-        else if (stage == "cmd")
-        {
-            // 一发即忘的批量脚本：没有等待器，直接把结果广播出去。
-            CommandFinished?.Invoke(this, message.Success, output);
         }
     }
 
