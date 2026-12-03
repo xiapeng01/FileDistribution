@@ -4,7 +4,7 @@
 >
 > 许可证：[MIT](LICENSE) · 作者：XiaPeng
 
-基于 .NET 10 / WPF / MVVM / TCP 的局域网目录分发工具。同一个程序可以配置为**主站**或**从站**：
+基于 .NET 10 / WPF / MVVM / TCP/QUIC 的局域网目录分发工具。核心逻辑集中在 `FileDistribution.Shared` 类库，WPF 主程序与控制台从站共用；同一个 WPF 程序可以配置为**主站**或**从站**：
 
 - 主站：把指定目录打包成 zip，一次性推送给所有已连接的从站，并实时显示每个从站的传输进度、当前阶段（等待命令 / 传输中 / 解压中）、结果（成功 / 异常），支持剔除从站和失败重试。主站同时监听 **TCP 与 QUIC（UDP，同端口号）** 双通道：从站 TCP 5 秒内连不上主站时自动改走 QUIC 备用通道（帧协议与全部业务功能完全一致，证书指纹经 UDP 发现应答下发校验；本机缺少 MsQuic 时自动只走 TCP）。
 - 从站：定时扫描**本机所有可用网络**的广播地址（UDP，TCP 不支持广播）；**广播无应答时自动对本机各网卡所在子网做全段单播探测兜底**（应对路由器 AP 隔离、交换机禁广播等广播不互通的环境），并可在从站页面**手动添加/删除主站地址**（IP 或 IP:连接端口，未写端口时默认使用主站连接端口，如 5177）；手动地址每次扫描都会被探测，主站在线（收到响应）时自动加入"发现的主站"列表并标记"已发现"。GUI 从站可开启**开机自启动**（写入当前用户注册表 Run 键，参数变化时自动同步，随 settings.json 持久化），且**启动后立即最小化到任务栏托盘**。当前已连接主站时，手动添加的新地址会被优先尝试：先断开当前连接再连接新地址，失败则自动回退到原主站并弹出错误提示。只有一个主站时自动连接，多个主站时弹窗人工选择，并记住本次选择供下次自动连接。收到 zip 后先落到临时目录，校验 SHA256 后解压并强制替换本地目标目录。可开启**以管理员权限启动**：以从站方式启动时自动请求 UAC 提权，未提权则按当前用户权限运行；在设置中开启该选项时可选择立即保存全部参数并以管理员权限重启。
@@ -13,6 +13,8 @@
 - 主站支持 **CMD 脚本列表**：可增删多条一行式 CMD 脚本（每条有独立的**间隔（秒）**），先在上方选择目标（**所有已连接从站**或指定从站）；「发送」逐条执行并等待结果，**批量发送全部**采用一发即忘方式按顺序逐条发出（每条发出后等待该条的间隔再发下一条，不阻塞、不等结果），执行结果异步回报到日志面板；从站侧脚本在后台执行，不阻塞其消息通道。脚本列表随配置持久化（保存到 settings.json），下次启动自动载入。
 - 主站支持 **分发前清空目标目录** 选项（分发配置卡片中勾选，随配置持久化）：开启后每次分发在**前置脚本结束后、发送压缩包前**，由从站清空接收目录下的全部内容（子目录与文件都删除，**保留目录本身**）。安全保护：目标目录是**驱动器根目录**（如 `C:\`）或**层级不足**时拒绝清空，并回报原因、本次分发放弃。GUI 从站与控制台从站行为一致。
 - **最小化到托盘**：GUI 主程序最小化时隐藏到任务栏托盘图标；右键单击图标弹出菜单，可选择**恢复窗口**或**退出**；**双击**图标直接恢复窗口。
+- **文件传输窗口**：主站/从站均可打开双栏文件浏览器，左侧为本机、右侧为远端，支持目录浏览、路径快捷入口、返回上级、勾选多个文件或目录，以及本地 → 远端 / 远端 → 本地两个方向的传输；不可访问目录会给出提示而不会让界面崩溃。传输按钮按当前焦点所在侧自动切换方向。
+- **失败处理与批量打包**：单文件或多文件传输失败时，可逐项**重试当前项**、**跳过并继续**、**整批重传**，也可开启“失败时自动跳过并继续”。多选时可勾选**整批打包传输（到对端再解压）**：只发送一个 zip，接收端解压到目标根目录，避免多次握手和目录层级偏差。
 
 ## 环境要求
 
@@ -27,6 +29,15 @@ dotnet build .\FileDistribution.slnx -c Release
 ```
 
 开发时也可以直接 `dotnet run --project .\src\FileDistribution\FileDistribution.csproj`。
+
+控制台从站：
+
+```powershell
+dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveConsole.csproj -- --auto
+.\src\FileDistribution.SlaveConsole\bin\Release\net10.0-windows\FileDistribution.SlaveConsole.exe --auto
+```
+
+控制台项目只引用 `FileDistribution.Shared`，不会把 WPF 主程序 `FileDistribution.exe/dll` 复制到自身输出目录。部署到主站的 `Console\` 子目录或单独分发时，请同时携带 `FileDistribution.Shared.dll` 及控制台自身的 `.exe/.dll/.deps.json/.runtimeconfig*.json`，不要混用不同版本的共享库。
 
 ## 快速开始
 
@@ -65,25 +76,28 @@ netsh advfirewall firewall add rule name="FileDistribution UDP" dir=in action=al
 
 端口可在设置页修改（需保证局域网内各机器配置的发现端口一致）。仍发现不了时依次检查：两台机器的网络配置文件（"公用网络"下规则可能未生效，建议改"专用"）、是否处于不同子网/VLAN 或路由器开启了 AP 隔离（广播不跨网段，此时用从站「手动添加主站」主动直连）。
 
+发现应答除 UDP 源地址外，还会携带主站自身网卡的 IPv4 地址列表（`hosts`）。控制台从站会同时探测 UDP 源地址和 `hosts` 中的地址，按 `MasterId` 合并同一主站的多条记录，并优先使用 TCP/QUIC 可达的地址。这样即使 UDP 应答经过虚拟网卡/NAT 导致源地址失真（例如多台主站都显示成同一个 `10.0.2.3`），也能改用主站真实地址连接。若所有候选地址都不可达，控制台会打印“其中 0 个可连接”，并提示检查主站 TCP 端口、防火墙或虚拟网卡/NAT 地址。
+
 ## 从站控制台版（FileDistribution.SlaveConsole）
 
 ```powershell
 dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveConsole.csproj
 ```
 
-- 与 WPF 从站功能完全一致（TCP/UDP、进度、前后脚本、CMD 脚本、提权目录设置等），但**不保存任何参数**。握手时上报客户端类型 `console`，主站从站列表中会显示紫色「控制台」标记（图形界面从站标记为 `gui`，无标记）。
+- 与 WPF 从站共用 `FileDistribution.Shared` 核心代码（TCP/QUIC、进度、前后脚本、CMD 脚本、目录设置等），但**不保存任何参数**。握手时上报客户端类型 `console`，主站从站列表中会显示紫色「控制台」标记（图形界面从站标记为 `gui`，无标记）。
 - 接收目录留空或输入无效时不强制重问：连接后**以主站下发的默认接收目录为准**；主站也未指定默认目录时，自动回退到**可执行文件目录下的 `tmp` 临时目录**作为接收目录（后续主站随时可下发目录覆盖）。
 - **临时文件目录**：GUI 与控制台客户端的所有临时文件（收包压缩包、待执行脚本 .bat 等）统一放在**可执行文件所在目录的 `tmp` 子目录**下，用完即删，启动时自动清理超过 24 小时的残留。
-- 启动流程：输入接收目录（回车默认程序目录下 `received`）→ 输入主站 IP（`IP` 或 `IP:TCP端口`，**回车自动扫描**）。
-- **`--auto`（静默模式）**：`FileDistribution.SlaveConsole --auto` 跳过全部人工输入，自动连接扫描到的**第一个**主站；接收目录以**主站下发的为准**，主站未下发时使用**程序目录下的 `tmp`**；被主站移出后 60 秒自动重新扫描主站，断线自动重连。无人工交互，适合用**任务计划程序**（勾选"不管用户是否登录都要运行"，起始于 exe 目录）或 **NSSM/WinSW 包装为系统服务**开机无人值守运行。
-- 输入的 IP 不可达时自动转局域网扫描；扫描到 **1 个主站自动连接**，**多个主站倒计时 20 秒**人工输入序号选择，超时自动连第 1 个。
+- 启动流程：输入接收目录（回车表示以主站下发目录为准）→ 输入主站 IP（`IP` 或 `IP:TCP端口`，**回车自动扫描**）。
+- **`--auto`（静默模式）**：`FileDistribution.SlaveConsole --auto` 跳过全部人工输入，自动连接扫描到的**第一个可连接主站**；接收目录以**主站下发的为准**，主站未下发时使用**程序目录下的 `tmp`**；被主站移出后 60 秒自动重新扫描主站，断线自动重连。无人工交互，适合用**任务计划程序**（勾选"不管用户是否登录都要运行"，起始于 exe 目录）或 **NSSM/WinSW 包装为系统服务**开机无人值守运行。
+- 输入的 IP 不可达时自动转局域网扫描；扫描到 **1 个可连接主站自动连接**，**多个主站倒计时 20 秒**人工输入序号选择，超时自动连第 1 个。
+- 扫描结果会按 `MasterId` 合并多网卡产生的重复记录，并探测 TCP 可达性；UDP 源地址不可达但主站下发了真实 `hosts` 时，会自动改用真实地址。全部不可达时会打印扫描到的地址和“其中 0 个可连接”，便于判断是防火墙还是虚拟网卡/NAT 地址问题。
 - 连接出错或断开后每 **5 秒自动重连**并打印提示信息；日志实时输出到控制台。
 
 ## 配置与临时文件
 
 - 参数文件：**程序所在目录**的 `settings.json`，随程序一起携带；启动时自动载入，关闭应用时把当前全部参数写回。首次运行没有该文件时按默认配置启动（角色为从站）。
 - 若程序目录不可写（例如放在 Program Files），会自动改存到 `%AppData%\FileDistribution\settings.json`。
-- 从站启动后若存在"上次成功连接的主站"，会优先直连该主站（尚未扫描到主站时每 15 秒重试一次），同时保持局域网扫描。
+- GUI 从站启动后若存在"上次成功连接的主站"，会优先直连该主站（尚未扫描到主站时每 15 秒重试一次），同时保持局域网扫描；控制台从站不保存参数，重启后按上面的可达性筛选重新扫描并选择主站。
 - 主站分发包缓存：`%AppData%\FileDistribution\packages\`（保留最近 3 个，供失败重试使用）
 - 客户端临时文件（GUI 与控制台从站）：**可执行文件所在目录的 `tmp\`**（收包压缩包、待执行脚本 .bat 等），用完即删，启动时自动清理超过 24 小时的残留
 - 替换暂存/备份目录：目标目录同级的 `.filedist_staging_*` / `.filedist_backup_*`，成功后自动清理
@@ -103,27 +117,28 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 
 - 从站 → 主站：`hello`（握手，含 `clientType`：`gui` / `console`）、`status`（阶段与进度）、`result`（最终结果）、`notice`（接收目录状态）、`targetAck`（目录设置确认）、`pong`
 - 主站 → 从站：`helloAck`、`deployBegin`、`deployChunk`、`deployEnd`、`setTarget`（下发接收目录）、`clearTarget`（清空目标目录）、`ping`、`kick`
-- 发现：UDP 广播 `FILEDIST_DISCOVER_V1`，主站单播回复 `{ masterId, name, port, machineName, version, slaveCount }`
+- 发现：UDP 广播 `FILEDIST_DISCOVER_V1`，主站单播回复 `{ masterId, name, port, machineName, version, slaveCount, quicPort, quicThumbprint, hosts }`。`hosts` 为主站自身 IPv4 地址列表，避免虚拟网卡/NAT 改写 UDP 源地址后从站连错地址。
 
 压缩包按 128 KB 分块发送，主站据此计算传输进度；从站解压时按条目/文件数量回传进度。
 
 ## 项目结构
 
 ```
-FileDistribution.slnx           解决方案（XML 格式）
-src/FileDistribution/           WPF 应用（主站/从站图形界面）
-src/FileDistribution.SlaveConsole/  从站控制台版（不保存参数，见下）
-  Common/                       MVVM 基础设施（通知、命令、转换器、UI 调度、提权助手）
-  Core/Protocol                 帧协议与消息定义
-  Core/Discovery                UDP 主站发现（应答器、扫描器、网卡广播地址计算）
-  Core/Deployment               目录打包、解压与强制替换、脚本执行
-  Core/Master                   主站 TCP 服务、从站会话
-  Core/Slave                    从站连接与接收处理
-  Services/                     配置持久化、日志、对话框
-  ViewModels/                   主站、从站、设置、主窗口视图模型
-  Views/                        主窗口、主站页、从站页、设置页、主站选择窗口
-  Controls/                     日志面板
-  Themes/                       全局样式
+FileDistribution.slnx                 解决方案（XML 格式）
+src/FileDistribution.Shared/          GUI 与控制台共用的核心类库（不依赖 WPF）
+  Common/                             通知、命令、路径/目录工具、UI 调度抽象
+  Core/Protocol                       帧协议与消息定义
+  Core/Discovery                      UDP 主站发现、主机地址下发、网卡广播地址计算
+  Core/Deployment                     目录打包、解压与强制替换、脚本执行
+  Core/Master                         主站 TCP/QUIC 服务、从站会话
+  Core/Slave                          从站连接与接收处理
+  Services/                           配置持久化、日志
+src/FileDistribution/                 WPF 应用（主站/从站图形界面）
+  ViewModels/                         主站、从站、设置、主窗口、文件传输视图模型
+  Views/                              主窗口、主站页、从站页、设置页、文件传输窗口
+  Controls/                           日志面板
+  Themes/                             全局样式
+src/FileDistribution.SlaveConsole/    从站控制台版（不保存参数，只引用 Shared）
 ```
 
 ## 说明
