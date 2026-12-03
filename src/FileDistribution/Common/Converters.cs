@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Data;
+using System.Windows.Media;
+using FileDistribution.Core.Master;
 
 namespace FileDistribution.Common;
 
@@ -19,6 +21,18 @@ public sealed class NonEmptyStringToVisibilityConverter : IValueConverter
 {
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
         => string.IsNullOrWhiteSpace(value as string) ? Visibility.Collapsed : Visibility.Visible;
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
+/// <summary>从站阶段转换为界面颜色；颜色定义留在 GUI 层，共享程序集不引用 WPF。</summary>
+public sealed class StageToBrushConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+        => value is SlaveStage stage
+            ? StageVisuals.GetBrush(stage)
+            : StageVisuals.GetBrush(SlaveStage.Offline);
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotSupportedException();

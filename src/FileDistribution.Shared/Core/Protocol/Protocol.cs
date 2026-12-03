@@ -22,10 +22,16 @@ public static class MessageTypes
     /// <summary>目录列表结果（从站 → 主站，条目放在二进制负载中）。</summary>
     public const string FsListResult = "fsListResult";
 
+    /// <summary>快捷位置结果：常用目录与驱动器（从站 → 主站，条目放在二进制负载中）。</summary>
+    public const string FsPlacesResult = "fsPlacesResult";
+
     /// <summary>从站向主站发送文件/文件夹的开始、分块与结束。</summary>
     public const string UploadBegin = "uploadBegin";
     public const string UploadChunk = "uploadChunk";
     public const string UploadEnd = "uploadEnd";
+
+    /// <summary>整批打包传输应答（从站 → 主站）。旧版从站不会回应，主站据此判断不支持。</summary>
+    public const string BatchAck = "batchAck";
 
     // 主站 -> 从站
     public const string HelloAck = "helloAck";
@@ -50,8 +56,17 @@ public static class MessageTypes
     /// <summary>枚举从站目录（主站 → 从站）。</summary>
     public const string FsList = "fsList";
 
+    /// <summary>获取从站的常用目录与驱动器列表（主站 → 从站）。</summary>
+    public const string FsPlaces = "fsPlaces";
+
     /// <summary>请求从站发送文件/文件夹到主站（主站 → 从站）。</summary>
     public const string FsPull = "fsPull";
+
+    /// <summary>
+    /// 整批打包传输开始（主站 → 从站）：负载是把本次勾选的多个文件/文件夹打成的单个压缩包，
+    /// 从站解压到 TargetPath 根下（保持各条目名称），而不是追加成子文件夹。
+    /// </summary>
+    public const string BatchBegin = "batchBegin";
 }
 
 /// <summary>所有消息共用的信封结构，二进制负载由帧协议单独携带。</summary>
@@ -109,6 +124,15 @@ public sealed class Envelope
     /// <summary>从站接收目录（主站下发 setTarget、从站回报 notice/targetAck；单文件传输时为目标目录）。</summary>
     public string? TargetPath { get; set; }
 
+    /// <summary>
+    /// 整批打包：true 表示负载是“多个选中项打成一个压缩包”，接收方解压到 TargetPath 根下，
+    /// 各条目的文件名/文件夹名已经写在压缩包内。用于 batchBegin 与 uploadBegin。
+    /// </summary>
+    public bool BatchTransfer { get; set; }
+
+    /// <summary>整批打包/批量下载的条目列表（fsPull 批量下载时，从站据此逐项打包）。</summary>
+    public List<BatchItem>? BatchItems { get; set; }
+
     /// <summary>脚本内容（主站下发 runScript 时使用）。</summary>
     public string? ScriptContent { get; set; }
 
@@ -131,6 +155,18 @@ public sealed class Envelope
     public string? Message { get; set; }
 
     public long Timestamp { get; set; }
+}
+
+/// <summary>整批打包中的一个条目：一个文件或一个文件夹。</summary>
+public sealed class BatchItem
+{
+    /// <summary>条目名称（压缩包内的顶层名称）。</summary>
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>条目在所属机器上的完整路径。</summary>
+    public string Path { get; set; } = string.Empty;
+
+    public bool IsDirectory { get; set; }
 }
 
 public static class ProtocolJson

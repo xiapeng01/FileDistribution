@@ -102,6 +102,48 @@ public partial class FileTransferWindow : Window
         }
     }
 
+    /// <summary>
+    /// 焦点进入某一侧面板时记录当前面板；移到两侧面板之外（操作栏除外）则清空。
+    /// 底部传输按钮据此只显示与当前聚焦面板匹配的那一个。
+    /// </summary>
+    private void OnPreviewGotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (DataContext is not FileTransferViewModel viewModel || e.NewFocus is not DependencyObject focus)
+        {
+            return;
+        }
+
+        if (IsWithin(LocalPane, focus))
+        {
+            viewModel.SetActivePane(TransferPane.Local);
+        }
+        else if (IsWithin(RemotePane, focus))
+        {
+            viewModel.SetActivePane(TransferPane.Remote);
+        }
+        else if (!IsWithin(ActionBar, focus))
+        {
+            viewModel.SetActivePane(TransferPane.None);
+        }
+    }
+
+    private static bool IsWithin(DependencyObject ancestor, DependencyObject? node)
+    {
+        while (node is not null)
+        {
+            if (ReferenceEquals(node, ancestor))
+            {
+                return true;
+            }
+
+            node = node is Visual or Visual3D
+                ? VisualTreeHelper.GetParent(node)
+                : LogicalTreeHelper.GetParent(node);
+        }
+
+        return false;
+    }
+
     private static T? FindAncestor<T>(DependencyObject? source) where T : DependencyObject
     {
         while (source is not null)

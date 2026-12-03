@@ -27,6 +27,75 @@ public sealed record DirectoryListing(
 /// <summary>文件传输进度（百分比 + 状态说明）。</summary>
 public readonly record struct FileTransferProgress(double Percent, string Status);
 
+/// <summary>文件传输窗口的快捷位置（常用目录或驱动器）。</summary>
+public sealed class FilePlaceDto
+{
+    public string Name { get; set; } = string.Empty;
+
+    public string Path { get; set; } = string.Empty;
+
+    /// <summary>folder：常用目录；drive：驱动器根目录。</summary>
+    public string Kind { get; set; } = "folder";
+}
+
+/// <summary>枚举本机常用目录与已就绪驱动器，供文件传输窗口一键跳转。</summary>
+public static class FilePlaces
+{
+    public static IReadOnlyList<FilePlaceDto> Collect()
+    {
+        var places = new List<FilePlaceDto>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        AddFolder(places, seen, "桌面", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+        AddFolder(places, seen, "文档", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+        AddFolder(places, seen, "下载", Path.Combine(profile, "Downloads"));
+        AddFolder(places, seen, "用户目录", profile);
+
+        try
+        {
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (!drive.IsReady || string.IsNullOrEmpty(drive.Name))
+                    {
+                        continue;
+                    }
+
+                    var root = drive.RootDirectory.FullName;
+                    if (!seen.Add(root))
+                    {
+                        continue;
+                    }
+
+                    places.Add(new FilePlaceDto { Name = root, Path = root, Kind = "drive" });
+                }
+                catch
+                {
+                    // 单个驱动器读取失败（未就绪 / 无权限）时跳过。
+                }
+            }
+        }
+        catch
+        {
+            // 驱动器枚举整体失败时只保留常用目录。
+        }
+
+        return places;
+    }
+
+    private static void AddFolder(List<FilePlaceDto> places, HashSet<string> seen, string name, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path) || !seen.Add(path))
+        {
+            return;
+        }
+
+        places.Add(new FilePlaceDto { Name = name, Path = path, Kind = "folder" });
+    }
+}
+
 /// <summary>目录枚举、打包与安全解压等文件系统基础操作。</summary>
 public static class FileSystemHelper
 {
@@ -201,6 +270,69 @@ public static class FileSystemHelper
             }
 
             progress?.Invoke(total == 0 ? 100 : (index + 1) * 100.0 / total);
+        }
+    }
+
+    /// <summary>
+    /// 把多个条目（文件或文件夹）打进同一个 zip：每个条目以自己的名称作为压缩包内的顶层路径，
+    /// 文件夹递归展开并保留空子目录。与 <see cref="CreateZipFromDirectory"/> 的区别是不追加额外的顶层文件夹。
+    /// </summary>
+    public static void CreateZipFromItems(IEnumerable<(string Path, string Name, bool IsDirectory)> items,
+        string zipPath, CancellationToken cancellationToken = default)
+    {
+        var parent = Path.GetDirectoryName(zipPath);
+        if (!string.IsNullOrEmpty(parent))
+        {
+            Directory.CreateDirectory(parent);
+        }
+
+        TryDeleteFile(zipPath);
+
+        using var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create);
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in items)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var name = SafeFileName(item.Name, Path.GetFileName(item.Path));
+            if (string.IsNullOrWhiteSpace(name) || !used.Add(name))
+            {
+                continue;
+            }
+
+            if (item.IsDirectory)
+            {
+                AddDirectoryEntries(archive, item.Path, name, cancellationToken);
+            }
+            else
+            {
+                archive.CreateEntryFromFile(item.Path, name, CompressionLevel.Optimal);
+            }
+        }
+    }
+
+    private static void AddDirectoryEntries(ZipArchive archive, string directory, string entryRoot,
+        CancellationToken cancellationToken)
+    {
+        var source = Path.GetFullPath(directory);
+        archive.CreateEntry(entryRoot + "/");
+
+        foreach (var sub in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var relative = Path.GetRelativePath(source, sub).Replace('\\', '/');
+            if (!string.IsNullOrEmpty(relative) && relative != ".")
+            {
+                archive.CreateEntry(entryRoot + "/" + relative + "/");
+            }
+        }
+
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var relative = Path.GetRelativePath(source, file).Replace('\\', '/');
+            archive.CreateEntryFromFile(file, entryRoot + "/" + relative, CompressionLevel.Optimal);
         }
     }
 

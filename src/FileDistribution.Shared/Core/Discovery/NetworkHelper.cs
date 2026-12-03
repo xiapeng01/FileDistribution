@@ -171,7 +171,8 @@ public static class NetworkHelper
         return result;
     }
 
-    public static string GetLocalIpv4List()
+    /// <summary>枚举本机可用 IPv4 地址，供发现应答下发真实连接地址。</summary>
+    public static IReadOnlyList<string> GetLocalIPv4Addresses()
     {
         try
         {
@@ -182,14 +183,20 @@ public static class NetworkHelper
                 .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
                 .Select(a => a.Address.ToString())
                 .Where(ip => ip != "127.0.0.1")
-                .Distinct()
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            return ips.Count == 0 ? "127.0.0.1" : string.Join(", ", ips);
+            return ips.Count == 0 ? new[] { "127.0.0.1" } : ips;
         }
         catch
         {
-            return "未知";
+            return Array.Empty<string>();
         }
+    }
+
+    public static string GetLocalIpv4List()
+    {
+        var ips = GetLocalIPv4Addresses();
+        return ips.Count == 0 ? "未知" : string.Join(", ", ips);
     }
 }

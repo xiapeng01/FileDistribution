@@ -3,7 +3,6 @@ using System.IO;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Windows.Media;
 using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
 using FileDistribution.Core.Files;
@@ -45,6 +44,8 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     private TaskCompletionSource<Envelope>? _resultSource;
     private TaskCompletionSource<Envelope>? _targetAckSource;
     private TaskCompletionSource<Envelope>? _probeSource;
+    private TaskCompletionSource<Envelope>? _batchAckSource;
+    private TaskCompletionSource<IReadOnlyList<FilePlaceDto>>? _placesSource;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<Envelope>> _scriptResultSources = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<DirectoryListing>> _listingSources = new(StringComparer.Ordinal);
     private PullReceiveContext? _pullContext;
@@ -132,7 +133,6 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
             if (SetProperty(ref _stage, value))
             {
                 OnPropertyChanged(nameof(StageText));
-                OnPropertyChanged(nameof(StageBrush));
                 OnPropertyChanged(nameof(IsBusy));
                 OnPropertyChanged(nameof(CanAcceptJob));
             }
@@ -223,9 +223,16 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
 
     public bool HasError => !string.IsNullOrWhiteSpace(ErrorMessage);
 
-    public string StageText => StageVisuals.GetText(Stage);
-
-    public Brush StageBrush => StageVisuals.GetBrush(Stage);
+    public string StageText => Stage switch
+    {
+        SlaveStage.Waiting => "等待命令",
+        SlaveStage.Transferring => "传输中",
+        SlaveStage.Verifying => "校验中",
+        SlaveStage.Extracting => "解压中",
+        SlaveStage.Completed => "已完成",
+        SlaveStage.Failed => "异常",
+        _ => "已断开"
+    };
 
     public string ProgressText => $"{Progress:0}%";
 
@@ -806,6 +813,161 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 把多个勾选项打成一个压缩包发给从站，由从站解压到目标目录根下（保持各条目名称）。
+    /// 发送前先等从站回 batchAck；旧版从站不会回应，据此判断不支持，避免长时间空等。
+    /// </summary>
+    public async Task<(bool Ok, string Message)> SendBatchAsync(IReadOnlyList<BatchItem> items,
+        string? targetDirectory, IProgress<FileTransferProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (items.Count == 0)
+        {
+            return (false, "没有要传输的内容。");
+        }
+
+        if (!_deployLock.Wait(0))
+        {
+            Detail = "已有传输任务正在执行，本次跳过";
+            return (false, "该从站正在执行其他传输任务，请稍后再试。");
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var token = linked.Token;
+        var ackSource = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _batchAckSource, ackSource);
+
+        var jobId = Guid.NewGuid().ToString("N");
+        var zipPath = Path.Combine(TempPaths.EnsureSubDirectory("transfer"), jobId + ".zip");
+
+        try
+        {
+            progress?.Report(new FileTransferProgress(0, $"正在打包 {items.Count} 项内容…"));
+            var entries = items.Select(item => (item.Path, item.Name, item.IsDirectory)).ToList();
+            await Task.Run(() => FileSystemHelper.CreateZipFromItems(entries, zipPath, token), token)
+                .ConfigureAwait(false);
+
+            var info = new FileInfo(zipPath);
+            var sha256 = await ComputeSha256Async(zipPath, token).ConfigureAwait(false);
+
+            ErrorMessage = null;
+            CurrentJobId = jobId;
+            Stage = SlaveStage.Transferring;
+            Progress = 0;
+            Detail = $"正在发送 {items.Count} 项内容…";
+            LastResultAt = null;
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.BatchBegin,
+                JobId = jobId,
+                FileName = $"批量内容（{items.Count} 项）",
+                TotalBytes = info.Length,
+                Sha256 = sha256,
+                BatchTransfer = true,
+                TargetPath = targetDirectory,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, token).ConfigureAwait(false);
+
+            Envelope ack;
+            try
+            {
+                ack = await ackSource.Task.WaitAsync(TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                throw new NotSupportedException(
+                    "从站没有响应整批打包请求（可能是从站版本较旧）。可取消勾选「多选时整批打包传输」后重试。");
+            }
+
+            if (!ack.Success)
+            {
+                throw new InvalidOperationException(ack.Message ?? "从站拒绝了本次整批传输。");
+            }
+
+            var resultSource = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Interlocked.Exchange(ref _resultSource, resultSource);
+
+            await SendChunksAsync(jobId, zipPath, info.Length, "内容已发送", token, 0, progress)
+                .ConfigureAwait(false);
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.DeployEnd,
+                JobId = jobId,
+                TotalBytes = info.Length
+            }, default, token).ConfigureAwait(false);
+
+            Progress = 100;
+            Stage = SlaveStage.Extracting;
+            Detail = "从站正在解压批量内容…";
+            progress?.Report(new FileTransferProgress(100, Detail));
+
+            var result = await resultSource.Task
+                .WaitAsync(TimeSpan.FromMinutes(60), token)
+                .ConfigureAwait(false);
+
+            LastResultAt = DateTime.Now;
+            var message = string.IsNullOrWhiteSpace(result.Message) ? "批量传输完成" : result.Message!;
+
+            if (result.Success)
+            {
+                Stage = SlaveStage.Completed;
+                Progress = 100;
+                Detail = message;
+                ErrorMessage = null;
+            }
+            else
+            {
+                Stage = SlaveStage.Failed;
+                Detail = "从站报告批量传输失败";
+                ErrorMessage = message;
+            }
+
+            progress?.Report(new FileTransferProgress(result.Success ? 100 : 0, message));
+            return (result.Success, message);
+        }
+        catch (OperationCanceledException)
+        {
+            Stage = SlaveStage.Failed;
+            Detail = "批量传输已中断";
+            ErrorMessage = "传输被取消或连接已断开。";
+            LastResultAt = DateTime.Now;
+            progress?.Report(new FileTransferProgress(0, ErrorMessage!));
+            return (false, ErrorMessage);
+        }
+        catch (Exception ex)
+        {
+            Stage = SlaveStage.Failed;
+            Detail = "批量传输失败";
+            ErrorMessage = ex.Message;
+            LastResultAt = DateTime.Now;
+            progress?.Report(new FileTransferProgress(0, ex.Message));
+            return (false, ex.Message);
+        }
+        finally
+        {
+            FileSystemHelper.TryDeleteFile(zipPath);
+            Interlocked.Exchange(ref _resultSource, null);
+            Interlocked.Exchange(ref _batchAckSource, null);
+            try
+            {
+                _deployLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 断线时 DisposeAsync 抢先释放了信号量。
+            }
+        }
+    }
+
+    /// <summary>从站对 batchBegin 的应答，用于区分“不支持批量”与“真的失败”。</summary>
+    internal void HandleBatchAck(Envelope message)
+    {
+        var source = Interlocked.CompareExchange(ref _batchAckSource, null, null);
+        source?.TrySetResult(message);
+    }
+
     private static async Task<string> ComputeSha256Async(string path, CancellationToken cancellationToken)
     {
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -918,6 +1080,62 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
             message.Success ? null : message.Message ?? "从站返回了未知错误。"));
     }
 
+    /// <summary>请求从站的常用目录与驱动器；失败时返回空列表，界面按“暂无快捷位置”处理。</summary>
+    public async Task<IReadOnlyList<FilePlaceDto>> GetPlacesAsync(
+        CancellationToken cancellationToken = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var source = new TaskCompletionSource<IReadOnlyList<FilePlaceDto>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _placesSource, source);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.FsPlaces,
+                JobId = Guid.NewGuid().ToString("N"),
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, linked.Token).ConfigureAwait(false);
+
+            return await source.Task.WaitAsync(TimeSpan.FromSeconds(15), linked.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            return Array.Empty<FilePlaceDto>();
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _placesSource, null, source);
+        }
+    }
+
+    /// <summary>从站返回的常用目录与驱动器（条目在二进制负载中）。</summary>
+    internal void HandleRemotePlaces(Envelope message, byte[] payload)
+    {
+        var source = Interlocked.CompareExchange(ref _placesSource, null, null);
+        if (source is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<FilePlaceDto> places = Array.Empty<FilePlaceDto>();
+        if (payload.Length > 0)
+        {
+            try
+            {
+                places = JsonSerializer.Deserialize<List<FilePlaceDto>>(payload, ProtocolJson.Options)
+                         ?? new List<FilePlaceDto>();
+            }
+            catch
+            {
+                places = Array.Empty<FilePlaceDto>();
+            }
+        }
+
+        source.TrySetResult(places);
+    }
+
     /// <summary>
     /// 请求从站把文件/文件夹发送到主站本地目录；文件夹由从站压缩后传输，主站解压到“本地目录/文件夹名”。
     /// </summary>
@@ -943,6 +1161,64 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                 JobId = jobId,
                 TargetPath = remotePath,
                 DirectoryTransfer = isDirectory,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, linked.Token).ConfigureAwait(false);
+
+            var result = await context.Result.Task
+                .WaitAsync(TimeSpan.FromMinutes(60), linked.Token)
+                .ConfigureAwait(false);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            context.Cancel();
+            return (false, "传输已取消。");
+        }
+        catch (Exception ex)
+        {
+            context.Cancel();
+            return (false, ex.Message);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pullContext, null, context);
+            await context.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 批量下载：让从站把多个远端条目打成一个压缩包回传，主站解压到本地目标目录根下。
+    /// </summary>
+    public async Task<(bool Ok, string Message)> PullBatchAsync(IReadOnlyList<BatchItem> items,
+        string localTargetDirectory, IProgress<FileTransferProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (items.Count == 0)
+        {
+            return (false, "没有要传输的内容。");
+        }
+
+        var jobId = Guid.NewGuid().ToString("N");
+        var context = new PullReceiveContext(jobId, localTargetDirectory, isDirectory: true, progress,
+            isBatch: true);
+
+        if (Interlocked.CompareExchange(ref _pullContext, context, null) is not null)
+        {
+            return (false, "已有下载任务正在执行，请稍后再试。");
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.FsPull,
+                JobId = jobId,
+                TargetPath = items[0].Path,
+                DirectoryTransfer = true,
+                BatchTransfer = true,
+                BatchItems = items.ToList(),
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             }, default, linked.Token).ConfigureAwait(false);
 
@@ -1385,6 +1661,12 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         var pull = Interlocked.Exchange(ref _pullContext, null);
         pull?.Fail("与从站的连接已断开。");
 
+        var batchAck = Interlocked.Exchange(ref _batchAckSource, null);
+        batchAck?.TrySetException(new IOException("与从站的连接已断开。"));
+
+        var places = Interlocked.Exchange(ref _placesSource, null);
+        places?.TrySetException(new IOException("与从站的连接已断开。"));
+
         foreach (var listing in _listingSources)
         {
             listing.Value.TrySetException(new IOException("与从站的连接已断开。"));
@@ -1436,14 +1718,16 @@ internal sealed class PullReceiveContext : IAsyncDisposable
     private string? _rejectReason;
     private bool _canceled;
     private bool _saved;
+    private bool _isBatch;
 
     public PullReceiveContext(string jobId, string targetDirectory, bool isDirectory,
-        IProgress<FileTransferProgress>? progress)
+        IProgress<FileTransferProgress>? progress, bool isBatch = false)
     {
         JobId = jobId;
         _targetDirectory = targetDirectory;
         _isDirectory = isDirectory;
         _progress = progress;
+        _isBatch = isBatch;
         _tempPath = Path.Combine(TempPaths.EnsureSubDirectory("incoming-upload"),
             jobId + (isDirectory ? ".zip" : ".part"));
     }
@@ -1458,6 +1742,7 @@ internal sealed class PullReceiveContext : IAsyncDisposable
         _totalBytes = message.TotalBytes;
         _sha256 = message.Sha256;
         _fileName = FileSystemHelper.SafeFileName(message.FileName, JobId);
+        _isBatch = _isBatch || message.BatchTransfer;
 
         try
         {
@@ -1550,13 +1835,16 @@ internal sealed class PullReceiveContext : IAsyncDisposable
 
             var root = FileSystemHelper.Normalize(_targetDirectory);
             Directory.CreateDirectory(root);
-            var destination = Path.Combine(root, _fileName!);
+
+            // 整批打包的压缩包内已包含各条目名称，直接解压到目标目录根下。
+            var destination = _isBatch ? root : Path.Combine(root, _fileName!);
 
             if (_isDirectory)
             {
-                _progress?.Report(new FileTransferProgress(100, "正在解压文件夹…"));
+                var label = _isBatch ? "批量内容" : "文件夹";
+                _progress?.Report(new FileTransferProgress(100, $"正在解压{label}…"));
                 await Task.Run(() => FileSystemHelper.ExtractZipInto(_tempPath, destination,
-                        percent => _progress?.Report(new FileTransferProgress(percent, $"正在解压文件夹 {percent:0}%"))))
+                        percent => _progress?.Report(new FileTransferProgress(percent, $"正在解压{label} {percent:0}%"))))
                     .ConfigureAwait(false);
                 FileSystemHelper.TryDeleteFile(_tempPath);
             }
@@ -1573,7 +1861,9 @@ internal sealed class PullReceiveContext : IAsyncDisposable
 
             _saved = true;
             var resultMessage = _isDirectory
-                ? $"文件夹已保存：{destination}"
+                ? _isBatch
+                    ? $"批量内容已保存：{destination}"
+                    : $"文件夹已保存：{destination}"
                 : $"文件已保存：{destination}";
             _progress?.Report(new FileTransferProgress(100, resultMessage));
             Result.TrySetResult((true, resultMessage));

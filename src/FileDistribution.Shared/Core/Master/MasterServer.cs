@@ -126,7 +126,8 @@ public sealed class MasterServer : IAsyncDisposable
                 Version = typeof(MasterServer).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
                 SlaveCount = SessionCount,
                 QuicPort = QuicEnabled ? Port : 0,
-                QuicThumbprint = QuicEnabled ? QuicThumbprint : null
+                QuicThumbprint = QuicEnabled ? QuicThumbprint : null,
+                Hosts = NetworkHelper.GetLocalIPv4Addresses().ToList()
             }, _cts.Token);
             DiscoveryError = null;
         }
@@ -320,6 +321,12 @@ public sealed class MasterServer : IAsyncDisposable
                         break;
                     case MessageTypes.FsListResult:
                         connection.HandleRemoteListing(frame.Value.Message, frame.Value.Payload);
+                        break;
+                    case MessageTypes.FsPlacesResult:
+                        connection.HandleRemotePlaces(frame.Value.Message, frame.Value.Payload);
+                        break;
+                    case MessageTypes.BatchAck:
+                        connection.HandleBatchAck(frame.Value.Message);
                         break;
                     case MessageTypes.UploadBegin:
                         await connection.HandleUploadBeginAsync(frame.Value.Message).ConfigureAwait(false);

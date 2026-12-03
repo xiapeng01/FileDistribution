@@ -18,6 +18,7 @@ public sealed class AppSettings : ObservableObject
     private int _tcpPort = 5177;
     private int _discoveryPort = 5178;
     private string _sourceDirectory = string.Empty;
+    private List<SourceDirectorySetting> _sourceDirectories = new();
     private string _targetDirectory = string.Empty;
     private int _scanIntervalSeconds = 8;
     private string _clientName = Environment.MachineName;
@@ -59,6 +60,14 @@ public sealed class AppSettings : ObservableObject
     {
         get => _sourceDirectory;
         set => SetProperty(ref _sourceDirectory, value);
+    }
+
+    /// <summary>主站：可切换的分发目录列表（名称 + 路径），随配置持久化。</summary>
+    [JsonConverter(typeof(SourceDirectoryListConverter))]
+    public List<SourceDirectorySetting> SourceDirectories
+    {
+        get => _sourceDirectories;
+        set => SetProperty(ref _sourceDirectories, value ?? new List<SourceDirectorySetting>());
     }
 
     /// <summary>从站：接收并替换的目标目录。</summary>
@@ -184,6 +193,7 @@ public sealed class AppSettings : ObservableObject
         TcpPort = TcpPort,
         DiscoveryPort = DiscoveryPort,
         SourceDirectory = SourceDirectory,
+        SourceDirectories = SourceDirectories.Select(item => item.Clone()).ToList(),
         TargetDirectory = TargetDirectory,
         ScanIntervalSeconds = ScanIntervalSeconds,
         ClientName = ClientName,
@@ -209,6 +219,7 @@ public sealed class AppSettings : ObservableObject
         TcpPort = other.TcpPort;
         DiscoveryPort = other.DiscoveryPort;
         SourceDirectory = other.SourceDirectory;
+        SourceDirectories = other.SourceDirectories.Select(item => item.Clone()).ToList();
         TargetDirectory = other.TargetDirectory;
         ScanIntervalSeconds = other.ScanIntervalSeconds;
         ClientName = other.ClientName;
@@ -243,6 +254,88 @@ public sealed class CommandScriptSetting
         Text = Text,
         IntervalText = IntervalText
     };
+}
+
+/// <summary>主站目录列表中的一项：显示名称 + 目录路径（配置持久化模型）。</summary>
+public sealed class SourceDirectorySetting
+{
+    public string Name { get; set; } = string.Empty;
+
+    public string Path { get; set; } = string.Empty;
+
+    public SourceDirectorySetting Clone() => new()
+    {
+        Name = Name,
+        Path = Path
+    };
+}
+
+/// <summary>
+/// 兼容旧配置：SourceDirectories 早期是纯字符串数组，这里同时接受
+/// <c>["D:\\a"]</c> 与 <c>[{"Name":"Debug","Path":"D:\\a"}]</c> 两种格式。
+/// </summary>
+public sealed class SourceDirectoryListConverter : JsonConverter<List<SourceDirectorySetting>>
+{
+    public override List<SourceDirectorySetting> Read(ref Utf8JsonReader reader, Type typeToConvert,
+        JsonSerializerOptions options)
+    {
+        var list = new List<SourceDirectorySetting>();
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return list;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            reader.Skip();
+            return list;
+        }
+
+        while (reader.Read())
+        {
+            switch (reader.TokenType)
+            {
+                case JsonTokenType.EndArray:
+                    return list;
+                case JsonTokenType.String:
+                    var legacyPath = reader.GetString() ?? string.Empty;
+                    list.Add(new SourceDirectorySetting
+                    {
+                        Path = legacyPath,
+                        Name = PathHelper.SuggestName(legacyPath)
+                    });
+                    break;
+                case JsonTokenType.StartObject:
+                    var item = JsonSerializer.Deserialize<SourceDirectorySetting>(ref reader, options);
+                    if (item is not null)
+                    {
+                        list.Add(item);
+                    }
+
+                    break;
+                default:
+                    reader.Skip();
+                    break;
+            }
+        }
+
+        return list;
+    }
+
+    public override void Write(Utf8JsonWriter writer, List<SourceDirectorySetting> value,
+        JsonSerializerOptions options)
+    {
+        writer.WriteStartArray();
+        foreach (var item in value)
+        {
+            writer.WriteStartObject();
+            writer.WriteString(nameof(SourceDirectorySetting.Name), item.Name);
+            writer.WriteString(nameof(SourceDirectorySetting.Path), item.Path);
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+    }
 }
 
 public sealed class SettingsService
@@ -298,6 +391,20 @@ public sealed class SettingsService
                         PathHelper.NormalizeDirectory(settings.DefaultSlaveTargetDirectory);
                     settings.SingleFileTargetDirectory =
                         PathHelper.NormalizeDirectory(settings.SingleFileTargetDirectory);
+
+                    // 目录列表：规范化、去空、去重（保留用户原始顺序）；名称留空时用目录名。
+                    settings.SourceDirectories = settings.SourceDirectories
+                        .Where(item => !string.IsNullOrWhiteSpace(item.Path))
+                        .Select(item => new SourceDirectorySetting
+                        {
+                            Name = item.Name?.Trim() ?? string.Empty,
+                            Path = PathHelper.NormalizeDirectory(item.Path)
+                        })
+                        .Where(item => item.Path.Length > 0)
+                        .GroupBy(item => item.Path, StringComparer.OrdinalIgnoreCase)
+                        .Select(group => group.First())
+                        .ToList();
+
                     return settings;
                 }
             }

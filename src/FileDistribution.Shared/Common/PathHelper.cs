@@ -27,4 +27,18 @@ public static class PathHelper
             return trimmed;
         }
     }
+
+    /// <summary>取目录的最后一级名称作为默认显示名；根目录或无名称时回退为路径本身。</summary>
+    public static string SuggestName(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = path.Trim().Trim('"')
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var name = Path.GetFileName(trimmed);
+        return string.IsNullOrWhiteSpace(name) ? path.Trim() : name;
+    }
 }

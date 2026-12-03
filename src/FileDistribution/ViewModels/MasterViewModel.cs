@@ -28,6 +28,8 @@ public sealed class MasterViewModel : ObservableObject
     private DeployPackage? _lastPackage;
     private string? _lastSingleFilePath;
     private ScriptTargetOption? _selectedFileTarget;
+    private SourceDirectoryItem? _selectedSourceDirectory;
+    private bool _suppressSourceDirectorySave;
     private bool _isRunning;
     private bool _isPackaging;
     private ScriptTargetOption? _selectedScriptTarget;
@@ -73,6 +75,10 @@ public sealed class MasterViewModel : ObservableObject
         BrowseSingleFileTargetCommand = new RelayCommand(BrowseSingleFileTarget);
         ForceUpgradeAllCommand = new AsyncRelayCommand(ForceUpgradeAllAsync);
         FileTransferCommand = new RelayCommand(OpenFileTransfer);
+        AddSourceDirectoryCommand = new RelayCommand(AddSourceDirectory);
+        AddCurrentSourceDirectoryCommand = new RelayCommand(AddCurrentSourceDirectory);
+        EditSourceDirectoryCommand = new RelayCommand(EditSourceDirectory);
+        RemoveSourceDirectoryCommand = new RelayCommand(RemoveSourceDirectory);
 
         Slaves.CollectionChanged += (_, _) =>
         {
@@ -86,6 +92,7 @@ public sealed class MasterViewModel : ObservableObject
         RefreshScriptTargets();
         RefreshFileTargets();
         LoadScriptsFromSettings();
+        LoadSourceDirectoriesFromSettings();
 
         CommandScripts.CollectionChanged += (_, _) =>
             OnPropertyChanged(nameof(ScriptCountText));
@@ -110,6 +117,16 @@ public sealed class MasterViewModel : ObservableObject
 
     /// <summary>打开指定从站的双向文件传输窗口。</summary>
     public RelayCommand FileTransferCommand { get; }
+
+    /// <summary>分发目录列表：新增 / 修改 / 删除。</summary>
+    public RelayCommand AddSourceDirectoryCommand { get; }
+
+    /// <summary>把当前分发源目录直接加入列表。</summary>
+    public RelayCommand AddCurrentSourceDirectoryCommand { get; }
+
+    public RelayCommand EditSourceDirectoryCommand { get; }
+
+    public RelayCommand RemoveSourceDirectoryCommand { get; }
 
     public RelayCommand BrowseSourceCommand { get; }
 
@@ -159,6 +176,18 @@ public sealed class MasterViewModel : ObservableObject
     public string SourceDirectory => _settings.SourceDirectory;
 
     public bool HasSourceDirectory => !string.IsNullOrWhiteSpace(_settings.SourceDirectory);
+
+    /// <summary>可切换的分发目录列表，随配置持久化。</summary>
+    public ObservableCollection<SourceDirectoryItem> SourceDirectories { get; } = new();
+
+    public SourceDirectoryItem? SelectedSourceDirectory
+    {
+        get => _selectedSourceDirectory;
+        set => SetProperty(ref _selectedSourceDirectory, value);
+    }
+
+    public string SourceDirectoryCountText =>
+        SourceDirectories.Count == 0 ? "暂无目录" : $"{SourceDirectories.Count} 个目录";
 
     public bool IsRunning
     {
@@ -545,11 +574,277 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        _settings.SourceDirectory = folder;
+        var normalized = PathHelper.NormalizeDirectory(folder);
+        _settings.SourceDirectory = normalized;
         _settingsService.Save(_settings);
         OnPropertyChanged(nameof(SourceDirectory));
         OnPropertyChanged(nameof(HasSourceDirectory));
-        _log.Info($"分发源目录已设置为：{folder}");
+
+        // 若该目录已在列表中，顺带选中它，方便后续切换。
+        var index = IndexOfSourceDirectory(normalized);
+        if (index >= 0)
+        {
+            SelectedSourceDirectory = SourceDirectories[index];
+        }
+
+        _log.Info($"分发源目录已设置为：{normalized}");
+    }
+
+    /// <summary>从配置载入分发目录列表。</summary>
+    private void LoadSourceDirectoriesFromSettings()
+    {
+        SourceDirectories.Clear();
+
+        foreach (var setting in _settings.SourceDirectories)
+        {
+            var path = PathHelper.NormalizeDirectory(setting.Path);
+            if (string.IsNullOrWhiteSpace(path) || IndexOfSourceDirectory(path) >= 0)
+            {
+                continue;
+            }
+
+            SourceDirectories.Add(CreateSourceDirectoryItem(setting.Name, path));
+        }
+
+        SelectedSourceDirectory =
+            SourceDirectories.FirstOrDefault(item =>
+                string.Equals(item.Path, _settings.SourceDirectory, StringComparison.OrdinalIgnoreCase))
+            ?? SourceDirectories.FirstOrDefault();
+        OnPropertyChanged(nameof(SourceDirectoryCountText));
+    }
+
+    private SourceDirectoryItem CreateSourceDirectoryItem(string name, string path) =>
+        new()
+        {
+            Name = name,
+            Path = path,
+            Changed = OnSourceDirectoryItemChanged
+        };
+
+    /// <summary>列表项名称编辑落盘；批量修改内部字段时用 _suppressSourceDirectorySave 抑制重复保存。</summary>
+    private void OnSourceDirectoryItemChanged()
+    {
+        if (_suppressSourceDirectorySave)
+        {
+            return;
+        }
+
+        PersistSourceDirectories();
+    }
+
+    private int IndexOfSourceDirectory(string path)
+    {
+        for (var i = 0; i < SourceDirectories.Count; i++)
+        {
+            if (string.Equals(SourceDirectories[i].Path, path, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static string DescribeSourceDirectory(SourceDirectoryItem item) =>
+        string.IsNullOrWhiteSpace(item.Name) ? item.Path : $"{item.Name}（{item.Path}）";
+
+    private void AddSourceDirectory()
+    {
+        var initial = SelectedSourceDirectory?.Path ?? _settings.SourceDirectory;
+        var folder = _dialogs.PickFolder(initial);
+        if (string.IsNullOrWhiteSpace(folder))
+        {
+            return;
+        }
+
+        var path = PathHelper.NormalizeDirectory(folder);
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            _dialogs.ShowError("目录无效", $"目录不存在或不可访问：{folder}");
+            return;
+        }
+
+        var existing = IndexOfSourceDirectory(path);
+        if (existing >= 0)
+        {
+            SelectedSourceDirectory = SourceDirectories[existing];
+            StatusMessage = "该目录已在列表中。";
+            return;
+        }
+
+        var item = CreateSourceDirectoryItem(PathHelper.SuggestName(path), path);
+        SourceDirectories.Add(item);
+        SelectedSourceDirectory = item;
+        PersistSourceDirectories();
+        StatusMessage = $"已添加分发目录：{DescribeSourceDirectory(item)}";
+        _log.Info($"分发目录列表新增：{path}");
+    }
+
+    /// <summary>把上方显示的当前源目录加入列表（已存在时只选中，不重复添加）。</summary>
+    private void AddCurrentSourceDirectory()
+    {
+        var current = PathHelper.NormalizeDirectory(_settings.SourceDirectory);
+        if (string.IsNullOrWhiteSpace(current))
+        {
+            _dialogs.ShowInfo("加入源目录", "当前还没有设置分发源目录，请先点「选择源目录」。");
+            return;
+        }
+
+        var existing = IndexOfSourceDirectory(current);
+        if (existing >= 0)
+        {
+            SelectedSourceDirectory = SourceDirectories[existing];
+            StatusMessage = "当前源目录已在列表中。";
+            return;
+        }
+
+        var item = CreateSourceDirectoryItem(PathHelper.SuggestName(current), current);
+        SourceDirectories.Add(item);
+        SelectedSourceDirectory = item;
+        PersistSourceDirectories();
+        StatusMessage = $"已将当前源目录加入列表：{DescribeSourceDirectory(item)}";
+        _log.Info($"分发目录列表加入当前源目录：{current}");
+    }
+
+    private void EditSourceDirectory()
+    {
+        if (SelectedSourceDirectory is not { } current)
+        {
+            _dialogs.ShowInfo("修改目录", "请先在列表中选择要修改的目录。");
+            return;
+        }
+
+        var index = IndexOfSourceDirectory(current.Path);
+        if (index < 0)
+        {
+            return;
+        }
+
+        var folder = _dialogs.PickFolder(current.Path);
+        if (string.IsNullOrWhiteSpace(folder))
+        {
+            return;
+        }
+
+        var path = PathHelper.NormalizeDirectory(folder);
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            _dialogs.ShowError("目录无效", $"目录不存在或不可访问：{folder}");
+            return;
+        }
+
+        var oldPath = current.Path;
+        if (string.Equals(path, oldPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var existing = IndexOfSourceDirectory(path);
+        if (existing >= 0 && existing != index)
+        {
+            SelectedSourceDirectory = SourceDirectories[existing];
+            _dialogs.ShowInfo("目录重复", "列表中已存在同一个目录。");
+            return;
+        }
+
+        // 名称仍是“目录名”这种默认值时，跟着新路径一起更新；用户自定义的名称保持不变。
+        var autoName = string.Equals(current.Name, PathHelper.SuggestName(oldPath),
+            StringComparison.OrdinalIgnoreCase);
+
+        _suppressSourceDirectorySave = true;
+        try
+        {
+            current.Path = path;
+            if (autoName)
+            {
+                current.Name = PathHelper.SuggestName(path);
+            }
+        }
+        finally
+        {
+            _suppressSourceDirectorySave = false;
+        }
+
+        SelectedSourceDirectory = current;
+
+        // 如果被修改的正是当前源目录，源目录跟着换成新路径，避免列表与实际配置不一致。
+        if (string.Equals(_settings.SourceDirectory, oldPath, StringComparison.OrdinalIgnoreCase))
+        {
+            _settings.SourceDirectory = path;
+            OnPropertyChanged(nameof(SourceDirectory));
+            OnPropertyChanged(nameof(HasSourceDirectory));
+        }
+
+        PersistSourceDirectories();
+        StatusMessage = $"已修改分发目录：{DescribeSourceDirectory(current)}";
+        _log.Info($"分发目录列表修改：{oldPath} → {path}");
+    }
+
+    private void RemoveSourceDirectory()
+    {
+        if (SelectedSourceDirectory is not { } current)
+        {
+            _dialogs.ShowInfo("删除目录", "请先在列表中选择要删除的目录。");
+            return;
+        }
+
+        var index = IndexOfSourceDirectory(current.Path);
+        if (index < 0)
+        {
+            return;
+        }
+
+        SourceDirectories.RemoveAt(index);
+        SelectedSourceDirectory = SourceDirectories.Count == 0
+            ? null
+            : SourceDirectories[Math.Min(index, SourceDirectories.Count - 1)];
+        PersistSourceDirectories();
+        StatusMessage = $"已从列表移除：{DescribeSourceDirectory(current)}";
+        _log.Info($"分发目录列表移除：{current.Path}");
+    }
+
+    /// <summary>双击目录列表项：把该项设为分发源目录。</summary>
+    public void UseSourceDirectory(SourceDirectoryItem? item)
+    {
+        if (item is null)
+        {
+            return;
+        }
+
+        var normalized = PathHelper.NormalizeDirectory(item.Path);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return;
+        }
+
+        if (!Directory.Exists(normalized))
+        {
+            _dialogs.ShowError("目录不可用",
+                $"目录不存在或不可访问：{normalized}\n可选中该项后点「修改」改用其他目录。");
+            return;
+        }
+
+        _settings.SourceDirectory = normalized;
+        _settingsService.Save(_settings);
+        OnPropertyChanged(nameof(SourceDirectory));
+        OnPropertyChanged(nameof(HasSourceDirectory));
+        SelectedSourceDirectory = item;
+
+        StatusMessage = $"分发源目录已切换为：{DescribeSourceDirectory(item)}";
+        _log.Info($"分发源目录已通过目录列表切换为：{normalized}");
+    }
+
+    private void PersistSourceDirectories()
+    {
+        _settings.SourceDirectories = SourceDirectories
+            .Select(item => new SourceDirectorySetting
+            {
+                Name = item.Name.Trim(),
+                Path = item.Path
+            })
+            .ToList();
+        _settingsService.Save(_settings);
+        OnPropertyChanged(nameof(SourceDirectoryCountText));
     }
 
     private void OpenSourceFolder()

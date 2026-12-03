@@ -9,6 +9,7 @@
         WindowStartupLocation="CenterOwner"
         Background="{StaticResource AppBackground}"
         FontFamily="Segoe UI, Microsoft YaHei UI"
+        PreviewGotKeyboardFocus="OnPreviewGotKeyboardFocus"
         TextOptions.TextFormattingMode="Ideal">
     <Grid Margin="20">
         <Grid.RowDefinitions>
@@ -35,9 +36,10 @@
             </Grid.ColumnDefinitions>
 
             <!-- 本机 -->
-            <Border Grid.Column="0" Style="{StaticResource Card}">
+            <Border x:Name="LocalPane" Grid.Column="0" Style="{StaticResource Card}">
                 <Grid Margin="0">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
@@ -48,43 +50,90 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="{Binding Local.Title}" FontSize="16" FontWeight="SemiBold"
-                                   VerticalAlignment="Center" />
-                        <TextBox Grid.Column="1" Width="150" Style="{StaticResource InputBox}"
-                                 ToolTip="按名称筛选"
-                                 Text="{Binding Local.FilterText, UpdateSourceTrigger=PropertyChanged}" />
-                        <TextBlock Grid.Column="2" Text="{Binding Local.RoleText}"
-                                   Style="{StaticResource Caption}" Margin="10,0,0,0"
-                                   VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Local.Title}" FontSize="16" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                            <Rectangle Width="1" Height="14" Fill="#D1D5DB" Margin="12,0,10,0"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding Local.RoleText}" Style="{StaticResource Caption}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="筛选" FontSize="12" Foreground="#64748B"
+                                       Margin="0,0,6,0" VerticalAlignment="Center" />
+                            <TextBox Width="150" Style="{StaticResource InputBox}"
+                                     ToolTip="按名称筛选"
+                                     Text="{Binding Local.FilterText, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
                     </Grid>
 
                     <Grid Grid.Row="1" Margin="0,10,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Button Content="↑" Width="34" Padding="0" Style="{StaticResource SecondaryButton}"
-                                Command="{Binding Local.UpCommand}" ToolTip="上级目录" />
-                        <TextBox Grid.Column="1" Margin="8,0" Style="{StaticResource InputBox}"
+                        <Button Width="34" Padding="0" Style="{StaticResource SecondaryButton}"
+                                Command="{Binding Local.BackCommand}" ToolTip="返回上次的目录">
+                            <Path Width="16" Height="16" Stretch="None" Stroke="#1E293B"
+                                  StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round" Data="M13.2,8 L3,8 M6.6,4.4 L3,8 L6.6,11.6" />
+                        </Button>
+                        <Button Grid.Column="1" Width="34" Padding="0" Margin="6,0,0,0"
+                                Style="{StaticResource SecondaryButton}"
+                                Command="{Binding Local.UpCommand}" ToolTip="上级目录">
+                            <Path Width="16" Height="16" Stretch="None" Stroke="#1E293B"
+                                  StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round" Data="M8,13.2 L8,3 M4.4,6.6 L8,3 L11.6,6.6" />
+                        </Button>
+                        <TextBox Grid.Column="2" Margin="8,0" Style="{StaticResource InputBox}"
                                  Text="{Binding Local.PathInput, UpdateSourceTrigger=PropertyChanged}"
                                  KeyDown="OnLocalPathKeyDown"
                                  ToolTip="输入完整路径后按回车跳转" />
-                        <Button Grid.Column="2" Content="浏览…" Style="{StaticResource SecondaryButton}"
+                        <Button Grid.Column="3" Content="浏览…" Style="{StaticResource SecondaryButton}"
                                 Padding="10,6" FontSize="12"
                                 Command="{Binding Local.BrowseCommand}"
                                 Visibility="{Binding Local.ShowBrowse, Converter={StaticResource BoolToVisibility}}" />
-                        <Button Grid.Column="3" Content="⟳" Width="34" Padding="0"
+                        <Button Grid.Column="4" Width="34" Padding="0"
                                 Style="{StaticResource SecondaryButton}" Margin="8,0,0,0"
-                                Command="{Binding Local.RefreshCommand}" ToolTip="刷新当前目录" />
+                                Command="{Binding Local.RefreshCommand}" ToolTip="刷新当前目录">
+                            <Path Width="16" Height="16" Stretch="None" Stroke="#1E293B"
+                                  StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round"
+                                  Data="M11.54,4.46 A5,5 0 1 1 6.71,3.17 M4.86,4.8 L6.71,3.17 L4.3,2.68" />
+                        </Button>
                     </Grid>
 
-                    <ListView x:Name="LocalList" Grid.Row="2" ItemsSource="{Binding Local.Entries}"
+                    <!-- 快捷位置：常用目录与驱动器，一键跳转 -->
+                    <ItemsControl Grid.Row="2" DataContext="{Binding Local}" ItemsSource="{Binding Places}"
+                                  Margin="0,0,0,8">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button Style="{StaticResource SecondaryButton}" Margin="0,0,4,4" Padding="8,2"
+                                        FontSize="11.5" ToolTip="{Binding Path}"
+                                        Command="{Binding DataContext.OpenPlaceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                        CommandParameter="{Binding}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding Icon}" FontFamily="Segoe UI Emoji"
+                                                   FontSize="11" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <ListView x:Name="LocalList" Grid.Row="3" ItemsSource="{Binding Local.Entries}"
                               SelectionMode="Extended" BorderThickness="0" Background="White"
-                              MinHeight="280" MouseDoubleClick="OnLocalListDoubleClick"
+                              MinHeight="200" MouseDoubleClick="OnLocalListDoubleClick"
                               ScrollViewer.VerticalScrollBarVisibility="Auto"
                               ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListView.ItemContainerStyle>
@@ -95,7 +144,7 @@
                         </ListView.ItemContainerStyle>
                         <ListView.View>
                             <GridView>
-                                <GridViewColumn Width="26">
+                                <GridViewColumn Width="34">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
@@ -103,7 +152,7 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn Header="名称" Width="230">
+                                <GridViewColumn Header="名称" Width="190">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <StackPanel Orientation="Horizontal">
@@ -115,7 +164,15 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn Header="修改日期" Width="100">
+                                <GridViewColumn Header="扩展名" Width="70">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding ExtensionText}" FontSize="12"
+                                                       Foreground="#4B5563" VerticalAlignment="Center" />
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+                                <GridViewColumn Header="修改日期" Width="130">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding ModifiedText}" FontSize="12"
@@ -123,7 +180,7 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn Header="大小" Width="64">
+                                <GridViewColumn Header="大小" Width="62">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding SizeText}" FontSize="12"
@@ -135,7 +192,7 @@
                         </ListView.View>
                     </ListView>
 
-                    <StackPanel Grid.Row="3" Margin="0,8,0,0">
+                    <StackPanel Grid.Row="4" Margin="0,8,0,0">
                         <TextBlock Text="{Binding Local.StatusText}" Foreground="{Binding Local.StatusBrush}"
                                    FontSize="11.5" TextWrapping="Wrap" />
                         <DockPanel Margin="0,4,0,0">
@@ -150,9 +207,10 @@
             </Border>
 
             <!-- 远端 -->
-            <Border Grid.Column="2" Style="{StaticResource Card}">
+            <Border x:Name="RemotePane" Grid.Column="2" Style="{StaticResource Card}">
                 <Grid Margin="0">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
@@ -163,43 +221,90 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="{Binding Remote.Title}" FontSize="16" FontWeight="SemiBold"
-                                   VerticalAlignment="Center" />
-                        <TextBox Grid.Column="1" Width="150" Style="{StaticResource InputBox}"
-                                 ToolTip="按名称筛选"
-                                 Text="{Binding Remote.FilterText, UpdateSourceTrigger=PropertyChanged}" />
-                        <TextBlock Grid.Column="2" Text="{Binding Remote.RoleText}"
-                                   Style="{StaticResource Caption}" Margin="10,0,0,0"
-                                   VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Remote.Title}" FontSize="16" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                            <Rectangle Width="1" Height="14" Fill="#D1D5DB" Margin="12,0,10,0"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding Remote.RoleText}" Style="{StaticResource Caption}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="筛选" FontSize="12" Foreground="#64748B"
+                                       Margin="0,0,6,0" VerticalAlignment="Center" />
+                            <TextBox Width="150" Style="{StaticResource InputBox}"
+                                     ToolTip="按名称筛选"
+                                     Text="{Binding Remote.FilterText, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
                     </Grid>
 
                     <Grid Grid.Row="1" Margin="0,10,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Button Content="↑" Width="34" Padding="0" Style="{StaticResource SecondaryButton}"
-                                Command="{Binding Remote.UpCommand}" ToolTip="上级目录" />
-                        <TextBox Grid.Column="1" Margin="8,0" Style="{StaticResource InputBox}"
+                        <Button Width="34" Padding="0" Style="{StaticResource SecondaryButton}"
+                                Command="{Binding Remote.BackCommand}" ToolTip="返回上次的目录">
+                            <Path Width="16" Height="16" Stretch="None" Stroke="#1E293B"
+                                  StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round" Data="M13.2,8 L3,8 M6.6,4.4 L3,8 L6.6,11.6" />
+                        </Button>
+                        <Button Grid.Column="1" Width="34" Padding="0" Margin="6,0,0,0"
+                                Style="{StaticResource SecondaryButton}"
+                                Command="{Binding Remote.UpCommand}" ToolTip="上级目录">
+                            <Path Width="16" Height="16" Stretch="None" Stroke="#1E293B"
+                                  StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round" Data="M8,13.2 L8,3 M4.4,6.6 L8,3 L11.6,6.6" />
+                        </Button>
+                        <TextBox Grid.Column="2" Margin="8,0" Style="{StaticResource InputBox}"
                                  Text="{Binding Remote.PathInput, UpdateSourceTrigger=PropertyChanged}"
                                  KeyDown="OnRemotePathKeyDown"
                                  ToolTip="输入完整路径后按回车跳转" />
-                        <Button Grid.Column="2" Content="浏览…" Style="{StaticResource SecondaryButton}"
+                        <Button Grid.Column="3" Content="浏览…" Style="{StaticResource SecondaryButton}"
                                 Padding="10,6" FontSize="12"
                                 Command="{Binding Remote.BrowseCommand}"
                                 Visibility="{Binding Remote.ShowBrowse, Converter={StaticResource BoolToVisibility}}" />
-                        <Button Grid.Column="3" Content="⟳" Width="34" Padding="0"
+                        <Button Grid.Column="4" Width="34" Padding="0"
                                 Style="{StaticResource SecondaryButton}" Margin="8,0,0,0"
-                                Command="{Binding Remote.RefreshCommand}" ToolTip="刷新当前目录" />
+                                Command="{Binding Remote.RefreshCommand}" ToolTip="刷新当前目录">
+                            <Path Width="16" Height="16" Stretch="None" Stroke="#1E293B"
+                                  StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round"
+                                  Data="M11.54,4.46 A5,5 0 1 1 6.71,3.17 M4.86,4.8 L6.71,3.17 L4.3,2.68" />
+                        </Button>
                     </Grid>
 
-                    <ListView x:Name="RemoteList" Grid.Row="2" ItemsSource="{Binding Remote.Entries}"
+                    <!-- 快捷位置：从站的常用目录与驱动器，一键跳转 -->
+                    <ItemsControl Grid.Row="2" DataContext="{Binding Remote}" ItemsSource="{Binding Places}"
+                                  Margin="0,0,0,8">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button Style="{StaticResource SecondaryButton}" Margin="0,0,4,4" Padding="8,2"
+                                        FontSize="11.5" ToolTip="{Binding Path}"
+                                        Command="{Binding DataContext.OpenPlaceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                        CommandParameter="{Binding}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding Icon}" FontFamily="Segoe UI Emoji"
+                                                   FontSize="11" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <ListView x:Name="RemoteList" Grid.Row="3" ItemsSource="{Binding Remote.Entries}"
                               SelectionMode="Extended" BorderThickness="0" Background="White"
-                              MinHeight="280" MouseDoubleClick="OnRemoteListDoubleClick"
+                              MinHeight="200" MouseDoubleClick="OnRemoteListDoubleClick"
                               ScrollViewer.VerticalScrollBarVisibility="Auto"
                               ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListView.ItemContainerStyle>
@@ -210,7 +315,7 @@
                         </ListView.ItemContainerStyle>
                         <ListView.View>
                             <GridView>
-                                <GridViewColumn Width="26">
+                                <GridViewColumn Width="34">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
@@ -218,7 +323,7 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn Header="名称" Width="230">
+                                <GridViewColumn Header="名称" Width="190">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <StackPanel Orientation="Horizontal">
@@ -230,7 +335,15 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn Header="修改日期" Width="100">
+                                <GridViewColumn Header="扩展名" Width="70">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding ExtensionText}" FontSize="12"
+                                                       Foreground="#4B5563" VerticalAlignment="Center" />
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+                                <GridViewColumn Header="修改日期" Width="130">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding ModifiedText}" FontSize="12"
@@ -238,7 +351,7 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn Header="大小" Width="64">
+                                <GridViewColumn Header="大小" Width="62">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding SizeText}" FontSize="12"
@@ -250,7 +363,7 @@
                         </ListView.View>
                     </ListView>
 
-                    <StackPanel Grid.Row="3" Margin="0,8,0,0">
+                    <StackPanel Grid.Row="4" Margin="0,8,0,0">
                         <TextBlock Text="{Binding Remote.StatusText}" Foreground="{Binding Remote.StatusBrush}"
                                    FontSize="11.5" TextWrapping="Wrap" />
                         <DockPanel Margin="0,4,0,0">
@@ -265,7 +378,7 @@
             </Border>
         </Grid>
 
-        <Border Grid.Row="2" Style="{StaticResource Card}" Margin="0,12,0,0">
+        <Border x:Name="ActionBar" Grid.Row="2" Style="{StaticResource Card}" Margin="0,12,0,0">
             <StackPanel>
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -277,19 +390,57 @@
                                    TextWrapping="Wrap" />
                         <TextBlock Text="{Binding HintText}" Style="{StaticResource Caption}"
                                    Margin="0,4,0,0" TextWrapping="Wrap" />
+                        <WrapPanel Margin="0,6,0,0">
+                            <CheckBox Content="失败时自动跳过并继续" Margin="0,0,18,0" FontSize="11.5"
+                                      Foreground="#64748B" IsChecked="{Binding AutoSkipFailures}" />
+                            <CheckBox Content="多选时整批打包传输（到对端再解压）" FontSize="11.5"
+                                      Foreground="#64748B" IsChecked="{Binding BatchTransferEnabled}" />
+                        </WrapPanel>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
                                 Margin="14,0,0,0">
                         <Button Content="← 发送到本机" Style="{StaticResource SecondaryButton}"
                                 Padding="14,6" Margin="0,0,8,0"
                                 Command="{Binding SendToLocalCommand}"
-                                IsEnabled="{Binding CanTransfer}" />
+                                IsEnabled="{Binding CanTransfer}"
+                                Visibility="{Binding ShowSendToLocal, Converter={StaticResource BoolToVisibility}}" />
                         <Button Content="发送到远端 →" Style="{StaticResource PrimaryButton}"
                                 Padding="14,6"
                                 Command="{Binding SendToRemoteCommand}"
-                                IsEnabled="{Binding CanTransfer}" />
+                                IsEnabled="{Binding CanTransfer}"
+                                Visibility="{Binding ShowSendToRemote, Converter={StaticResource BoolToVisibility}}" />
                     </StackPanel>
                 </Grid>
+
+                <!-- 失败决策条：仅在某项传输失败且未开启自动跳过时出现 -->
+                <Border Background="#FFFBEB" BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="6"
+                        Padding="10,8" Margin="0,10,0,0"
+                        Visibility="{Binding IsAwaitingDecision, Converter={StaticResource BoolToVisibility}}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="传输出错，请选择处理方式" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="#92400E" />
+                            <TextBlock Text="{Binding FailurePromptText}" FontSize="11.5" Foreground="#92400E"
+                                       TextWrapping="Wrap" Margin="0,4,0,0" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
+                                    Margin="14,0,0,0">
+                            <Button Content="重试当前项" Style="{StaticResource PrimaryButton}"
+                                    Padding="12,5" Margin="0,0,6,0"
+                                    Command="{Binding RetryFailureCommand}" />
+                            <Button Content="跳过并继续" Style="{StaticResource SecondaryButton}"
+                                    Padding="12,5" Margin="0,0,6,0"
+                                    Command="{Binding SkipFailureCommand}" />
+                            <Button Content="完整重传" Style="{StaticResource SecondaryButton}"
+                                    Padding="12,5" ToolTip="从批次第一项开始重新传输全部内容"
+                                    Command="{Binding RetransferAllCommand}" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
 
                 <Expander Header="{Binding TaskSummary}" Margin="0,10,0,0" IsExpanded="True">
                     <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto">

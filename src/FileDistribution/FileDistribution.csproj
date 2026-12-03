@@ -29,6 +29,10 @@
     <Resource Include="Assets\app-icon-256.png" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\FileDistribution.Shared\FileDistribution.Shared.csproj" />
+  </ItemGroup>
+
   <!-- 仅引用 WinForms 程序集，不加全局隐式 using，避免与 WPF 类型（Brush/UserControl 等）冲突。 -->
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />

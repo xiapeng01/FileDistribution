@@ -18,6 +18,19 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // 共享层不引用 WPF，由 GUI 宿主注入 UI 线程封送器（控制台从站不注入）。
+        UiDispatcher.PostAction = callback =>
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is null || dispatcher.CheckAccess())
+            {
+                callback();
+                return;
+            }
+
+            dispatcher.BeginInvoke(callback);
+        };
+
         DispatcherUnhandledException += OnDispatcherUnhandledException;
 
         // 清理上次运行残留在 exe 目录 tmp 下的过期临时文件。

@@ -321,12 +321,21 @@ public sealed class SlaveAgent : IAsyncDisposable
                 await CompleteJobAsync(message.JobId, cancellationToken).ConfigureAwait(false);
                 return true;
 
+            case MessageTypes.BatchBegin:
+                await HandleBatchBeginAsync(message).ConfigureAwait(false);
+                return true;
+
             case MessageTypes.SingleFileProbe:
                 await HandleSingleFileProbeAsync(message).ConfigureAwait(false);
                 return true;
 
             case MessageTypes.FsList:
                 await HandleFsListAsync(message).ConfigureAwait(false);
+                return true;
+
+            case MessageTypes.FsPlaces:
+                // 驱动器枚举可能因网络盘变慢，放到后台执行，避免阻塞接收循环。
+                _ = Task.Run(() => HandleFsPlacesAsync(message));
                 return true;
 
             case MessageTypes.FsPull:
@@ -368,13 +377,14 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
     }
 
-    private void BeginJob(Envelope message)
+    private IncomingJob BeginJob(Envelope message)
     {
         // 单文件未完成的临时分片保留在磁盘上，便于下次重试断点续传；压缩包一律清理。
         CancelActiveJob(keepPartial: true);
 
         var jobId = string.IsNullOrWhiteSpace(message.JobId) ? Guid.NewGuid().ToString("N") : message.JobId!;
         var isSingleFile = message.SingleFile;
+        var isBatchTransfer = message.BatchTransfer && !isSingleFile && !message.Upgrade && !message.DirectoryTransfer;
         var isDirectoryTransfer = message.DirectoryTransfer && !isSingleFile && !message.Upgrade;
         var directory = TempPaths.EnsureSubDirectory("incoming");
         var tempPath = Path.Combine(directory, jobId + (isSingleFile ? ".part" : ".zip"));
@@ -408,6 +418,7 @@ public sealed class SlaveAgent : IAsyncDisposable
 
         string? singleFilePath = null;
         string? directoryDestination = null;
+        string? batchDestination = null;
         string? rejectReason;
 
         if (isSingleFile)
@@ -428,6 +439,25 @@ public sealed class SlaveAgent : IAsyncDisposable
             catch (Exception ex)
             {
                 rejectReason = $"单文件目标目录无效：{ex.Message}";
+            }
+        }
+        else if (isBatchTransfer)
+        {
+            // 整批打包：压缩包内已包含各条目名称，解压到目标目录根下即可。
+            try
+            {
+                var targetDirectory = string.IsNullOrWhiteSpace(message.TargetPath)
+                    ? _targetDirectory
+                    : PathHelper.NormalizeDirectory(message.TargetPath);
+                rejectReason = DirectoryInstaller.ValidateTargetDirectory(targetDirectory);
+                if (rejectReason is null)
+                {
+                    batchDestination = targetDirectory;
+                }
+            }
+            catch (Exception ex)
+            {
+                rejectReason = $"批量传输目标目录无效：{ex.Message}";
             }
         }
         else if (isDirectoryTransfer)
@@ -462,17 +492,21 @@ public sealed class SlaveAgent : IAsyncDisposable
             IsUpgrade = message.Upgrade,
             IsSingleFile = isSingleFile,
             IsDirectoryTransfer = isDirectoryTransfer,
+            IsBatchTransfer = isBatchTransfer,
             SingleFilePath = singleFilePath,
             DirectoryDestination = directoryDestination,
+            BatchDestination = batchDestination,
             RejectReason = rejectReason,
             Received = resumeOffset
         };
 
         var transferHint = isSingleFile
             ? (resumeOffset > 0 ? $"正在从 {DeployPackage.FormatSize(resumeOffset)} 处续传…" : "正在接收单文件…")
-            : isDirectoryTransfer
-                ? "正在接收文件夹…"
-                : "正在接收压缩包…";
+            : isBatchTransfer
+                ? "正在接收整批打包内容…"
+                : isDirectoryTransfer
+                    ? "正在接收文件夹…"
+                    : "正在接收压缩包…";
         ReportStage(SlaveStage.Transferring,
             message.TotalBytes <= 0 ? 0 : Math.Clamp(resumeOffset * 100.0 / message.TotalBytes, 0, 100),
             _activeJob.RejectReason ?? transferHint);
@@ -481,6 +515,10 @@ public sealed class SlaveAgent : IAsyncDisposable
         {
             var resumeHint = resumeOffset > 0 ? $"（从 {DeployPackage.FormatSize(resumeOffset)} 处续传）" : string.Empty;
             _log.Info($"开始接收单文件：{message.FileName ?? jobId} → {singleFilePath ?? "（目标目录不可用）"}{resumeHint}");
+        }
+        else if (isBatchTransfer)
+        {
+            _log.Info($"开始接收整批打包内容：{message.FileName ?? jobId} → {batchDestination ?? "（目标目录不可用）"}");
         }
         else if (isDirectoryTransfer)
         {
@@ -491,6 +529,38 @@ public sealed class SlaveAgent : IAsyncDisposable
             _log.Info(message.Upgrade
                 ? $"开始接收主站升级包：{message.FileName ?? jobId}（{DeployPackage.FormatSize(message.TotalBytes)}）"
                 : $"开始接收分发包：{message.FileName ?? jobId}（{DeployPackage.FormatSize(message.TotalBytes)}）");
+        }
+
+        return _activeJob;
+    }
+
+    /// <summary>
+    /// 整批打包开始：先建立接收任务并立即回报 batchAck，
+    /// 让主站能区分“从站版本不支持”与“从站拒绝/繁忙”。
+    /// </summary>
+    private async Task HandleBatchBeginAsync(Envelope message)
+    {
+        var job = BeginJob(message);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.BatchAck,
+                JobId = job.JobId,
+                Success = job.RejectReason is null,
+                Message = job.RejectReason
+            }).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 连接已断开，主站会按超时处理。
+        }
+
+        // 被拒绝时主站不会再发数据，立即释放临时文件，避免残留句柄。
+        if (job.RejectReason is not null)
+        {
+            CancelActiveJob();
         }
     }
 
@@ -549,6 +619,13 @@ public sealed class SlaveAgent : IAsyncDisposable
                 }
 
                 throw new InvalidDataException($"文件校验失败（期望 {job.Sha256}，实际 {actualHash}）。");
+            }
+
+            // 整批打包：压缩包内已包含各条目名称，直接解压到目标目录根下（合并覆盖，不删除已有内容）。
+            if (job.IsBatchTransfer)
+            {
+                await SaveBatchTransferAsync(job, activeId, cancellationToken).ConfigureAwait(false);
+                return;
             }
 
             // 文件夹：解压到目标目录下的同名文件夹（合并覆盖，不删除已有内容）。
@@ -660,6 +737,41 @@ public sealed class SlaveAgent : IAsyncDisposable
         }, cancellationToken), cancellationToken).ConfigureAwait(false);
 
         var message = $"文件夹已保存：{destination}";
+        ReportStage(SlaveStage.Completed, 100, message);
+        await SendStatusAsync(activeId, "extracting", 100, message).ConfigureAwait(false);
+        await SendResultAsync(activeId, true, message).ConfigureAwait(false);
+        JobCompleted?.Invoke(true, message);
+        _log.Success(message);
+    }
+
+    /// <summary>把已校验的整批压缩包解压到目标目录根下（各条目名称已在包内）。</summary>
+    private async Task SaveBatchTransferAsync(IncomingJob job, string activeId,
+        CancellationToken cancellationToken)
+    {
+        if (job.TotalBytes > 0 && job.Received != job.TotalBytes)
+        {
+            throw new InvalidDataException(
+                $"批量压缩包大小不符：期望 {job.TotalBytes} 字节，实际接收 {job.Received} 字节。");
+        }
+
+        var destination = job.BatchDestination
+                          ?? throw new InvalidOperationException("批量传输目标目录不可用。");
+
+        ReportStage(SlaveStage.Extracting, 0, "正在解压批量内容…");
+        await SendStatusAsync(activeId, "extracting", 0, "正在解压批量内容…").ConfigureAwait(false);
+
+        var lastReport = DateTime.MinValue;
+        await Task.Run(() => FileSystemHelper.ExtractZipInto(job.TempPath, destination, percent =>
+        {
+            ReportStage(SlaveStage.Extracting, percent, $"正在解压批量内容 {percent:0}%");
+            if (DateTime.UtcNow - lastReport > TimeSpan.FromMilliseconds(300))
+            {
+                lastReport = DateTime.UtcNow;
+                _ = SendStatusAsync(activeId, "extracting", percent, $"正在解压批量内容 {percent:0}%");
+            }
+        }, cancellationToken), cancellationToken).ConfigureAwait(false);
+
+        var message = $"批量内容已保存：{destination}";
         ReportStage(SlaveStage.Completed, 100, message);
         await SendStatusAsync(activeId, "extracting", 100, message).ConfigureAwait(false);
         await SendResultAsync(activeId, true, message).ConfigureAwait(false);
@@ -1048,6 +1160,36 @@ public sealed class SlaveAgent : IAsyncDisposable
         }, payload).ConfigureAwait(false);
     }
 
+    /// <summary>返回本机常用目录与驱动器列表；枚举失败时返回空列表而不是异常。</summary>
+    private async Task HandleFsPlacesAsync(Envelope message)
+    {
+        IReadOnlyList<FilePlaceDto> places;
+        try
+        {
+            places = FilePlaces.Collect();
+        }
+        catch
+        {
+            places = Array.Empty<FilePlaceDto>();
+        }
+
+        try
+        {
+            var payload = JsonSerializer.SerializeToUtf8Bytes(places, ProtocolJson.Options);
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.FsPlacesResult,
+                JobId = message.JobId,
+                Success = true,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, payload).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 连接已断开，主站不再需要这份列表。
+        }
+    }
+
     /// <summary>按主站请求把本地文件/文件夹发送到主站；文件夹先压缩，发送完删除临时包。</summary>
     private async Task HandleFsPullAsync(Envelope message, CancellationToken cancellationToken)
     {
@@ -1067,10 +1209,40 @@ public sealed class SlaveAgent : IAsyncDisposable
 
             var source = Path.GetFullPath(sourcePath);
             var isDirectory = message.DirectoryTransfer;
+            var isBatch = isDirectory && message.BatchItems is { Count: > 0 };
             string payloadPath;
             string fileName;
 
-            if (isDirectory)
+            if (isBatch)
+            {
+                // 整批下载：把多个条目打成一个压缩包，包内顶层名称即各条目名称。
+                var pending = new List<(string Path, string Name, bool IsDirectory)>();
+                foreach (var entry in message.BatchItems!)
+                {
+                    if (string.IsNullOrWhiteSpace(entry.Path))
+                    {
+                        await SendUploadEndAsync(jobId, false, "批量条目缺少路径。").ConfigureAwait(false);
+                        return;
+                    }
+
+                    var full = Path.GetFullPath(entry.Path);
+                    if (entry.IsDirectory ? !Directory.Exists(full) : !File.Exists(full))
+                    {
+                        await SendUploadEndAsync(jobId, false,
+                            $"{(entry.IsDirectory ? "文件夹" : "文件")}不存在或不可访问：{full}").ConfigureAwait(false);
+                        return;
+                    }
+
+                    pending.Add((full, entry.Name, entry.IsDirectory));
+                }
+
+                fileName = "批量内容";
+                tempZip = Path.Combine(TempPaths.EnsureSubDirectory("transfer"), jobId + ".zip");
+                await Task.Run(() => FileSystemHelper.CreateZipFromItems(pending, tempZip, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+                payloadPath = tempZip;
+            }
+            else if (isDirectory)
             {
                 if (!Directory.Exists(source))
                 {
@@ -1108,10 +1280,13 @@ public sealed class SlaveAgent : IAsyncDisposable
                 TotalBytes = info.Length,
                 Sha256 = sha256,
                 DirectoryTransfer = isDirectory,
+                BatchTransfer = isBatch,
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             }).ConfigureAwait(false);
 
-            _log.Info($"正在向主站发送{(isDirectory ? "文件夹" : "文件")}：{source}");
+            _log.Info(isBatch
+                ? $"正在向主站发送整批打包内容（{message.BatchItems!.Count} 项）"
+                : $"正在向主站发送{(isDirectory ? "文件夹" : "文件")}：{source}");
 
             var buffer = new byte[128 * 1024];
             await using (var stream = new FileStream(payloadPath, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -1990,10 +2165,16 @@ public sealed class SlaveAgent : IAsyncDisposable
         /// <summary>true 表示这是文件夹传输（deployBegin.DirectoryTransfer = true）。</summary>
         public bool IsDirectoryTransfer { get; init; }
 
+        /// <summary>true 表示这是整批打包传输（batchBegin.BatchTransfer = true）。</summary>
+        public bool IsBatchTransfer { get; init; }
+
         /// <summary>单文件传输时校验后的最终保存路径。</summary>
         public string? SingleFilePath { get; init; }
 
         /// <summary>文件夹传输时解压到的最终文件夹路径。</summary>
         public string? DirectoryDestination { get; init; }
+
+        /// <summary>整批打包传输时解压到的目标目录（根）。</summary>
+        public string? BatchDestination { get; init; }
     }
 }

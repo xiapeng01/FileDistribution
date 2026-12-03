@@ -5,6 +5,7 @@ using FileDistribution.Core;
 using FileDistribution.Core.Deployment;
 using FileDistribution.Core.Discovery;
 using FileDistribution.Core.Slave;
+using FileDistribution.Core.Transport;
 using FileDistribution.Services;
 
 namespace FileDistribution.SlaveConsole;
@@ -29,6 +30,7 @@ internal static class Program
     private static TaskCompletionSource<string> _disconnectSignal = CreateSignal();
     private static SlaveAgent? _activeAgent;
     private static bool _autoStart;
+    private static string? _lastDiscoverySummary;
 
     private static async Task<int> Main(string[] args)
     {
@@ -258,17 +260,22 @@ internal static class Program
             Write($"正在扫描局域网主站（UDP {DefaultDiscoveryPort}，每 {ScanInterval.TotalSeconds:0} 秒一轮，广播无应答时自动网段单播兜底）…");
             await Task.Delay(ScanInterval + TimeSpan.FromSeconds(1)).ConfigureAwait(false);
 
-            MasterBeacon? first;
+            List<MasterBeacon> snapshot;
             lock (known)
             {
-                first = known.Values.OrderByDescending(m => m.LastSeen).FirstOrDefault();
+                snapshot = known.Values.ToList();
             }
 
-            if (first is null)
+            var ranked = await RankMastersAsync(snapshot).ConfigureAwait(false);
+            WriteDiscoverySummary(ranked);
+
+            var connectable = ranked.Where(c => c.CanConnect).Select(c => c.Beacon).ToList();
+            if (connectable.Count == 0)
             {
                 continue;
             }
 
+            var first = connectable[0];
             log.Success($"已发现主站：{first.Name}（{first.Host}:{first.Port}），自动连接。");
             return first;
         }
@@ -349,24 +356,27 @@ internal static class Program
             List<MasterBeacon> snapshot;
             lock (known)
             {
-                snapshot = known.Values
-                    .OrderByDescending(m => m.LastSeen)
-                    .ToList();
+                snapshot = known.Values.ToList();
             }
 
-            if (snapshot.Count == 0)
+            // UDP 发现可能因多网卡产生同一主站的多条记录；先显示扫描结果，再优先选择 TCP/QUIC 可达的地址。
+            var ranked = await RankMastersAsync(snapshot).ConfigureAwait(false);
+            WriteDiscoverySummary(ranked);
+
+            var connectable = ranked.Where(c => c.CanConnect).Select(c => c.Beacon).ToList();
+            if (connectable.Count == 0)
             {
                 continue;
             }
 
-            if (snapshot.Count == 1)
+            if (connectable.Count == 1)
             {
-                var only = snapshot[0];
-                log.Success($"扫描到 1 个主站：{only.Name}（{only.Host}:{only.Port}），自动连接。");
+                var only = connectable[0];
+                log.Success($"扫描到 1 个可用主站：{only.Name}（{only.Host}:{only.Port}），自动连接。");
                 return only;
             }
 
-            var picked = await PickWithCountdownAsync(snapshot).ConfigureAwait(false);
+            var picked = await PickWithCountdownAsync(connectable).ConfigureAwait(false);
             if (picked is not null)
             {
                 log.Success($"已选择主站：{picked.Name}（{picked.Host}:{picked.Port}）。");
@@ -437,6 +447,124 @@ internal static class Program
         {
             return false;
         }
+    }
+
+    private sealed record MasterCandidate(MasterBeacon Beacon, bool TcpReachable, bool QuicAvailable, bool CanConnect);
+
+    /// <summary>
+    /// 一条发现记录展开成多个候选地址：UDP 应答源地址作为兜底，
+    /// 主站下发的内网地址优先，用于绕开虚拟网卡/NAT 改写的源地址。
+    /// </summary>
+    private static IEnumerable<MasterBeacon> ExpandBeaconHosts(MasterBeacon beacon)
+    {
+        var hosts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(beacon.Host))
+        {
+            hosts.Add(beacon.Host);
+        }
+
+        if (beacon.Hosts is not null)
+        {
+            hosts.AddRange(beacon.Hosts);
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var host in hosts)
+        {
+            if (string.IsNullOrWhiteSpace(host) || !seen.Add(host.Trim()))
+            {
+                continue;
+            }
+
+            yield return new MasterBeacon
+            {
+                MasterId = beacon.MasterId,
+                Name = beacon.Name,
+                Host = host.Trim(),
+                Port = beacon.Port,
+                MachineName = beacon.MachineName,
+                SlaveCount = beacon.SlaveCount,
+                QuicPort = beacon.QuicPort,
+                QuicThumbprint = beacon.QuicThumbprint,
+                Hosts = beacon.Hosts?.ToList() ?? [],
+                LastSeen = beacon.LastSeen
+            };
+        }
+    }
+
+    /// <summary>
+    /// 按可连接性整理扫描结果：保留全部发现记录，但把 TCP 可达（或主站提供 QUIC 且本机支持）的地址排在前面，
+    /// 并按同一 MasterId 合并多网卡产生的重复记录。这样既能显示“扫到了什么”，也不会误选不可达地址。
+    /// </summary>
+    private static async Task<List<MasterCandidate>> RankMastersAsync(IEnumerable<MasterBeacon> candidates)
+    {
+        var all = candidates
+            .Where(b => b is not null && b.Port is > 0 and <= 65535)
+            .SelectMany(ExpandBeaconHosts)
+            .Where(b => !string.IsNullOrWhiteSpace(b.Host))
+            .ToList();
+        if (all.Count == 0)
+        {
+            return [];
+        }
+
+        var probed = await Task.WhenAll(all.Select(async beacon =>
+            (Beacon: beacon,
+             TcpReachable: await ProbeTcpAsync(beacon.Host, beacon.Port).ConfigureAwait(false)))).ConfigureAwait(false);
+
+        var ranked = probed
+            .Select(p =>
+            {
+                var quic = p.Beacon.QuicPort > 0 && QuicTransport.IsSupported;
+                return new MasterCandidate(p.Beacon, p.TcpReachable, quic, p.TcpReachable || quic);
+            })
+            .OrderByDescending(c => c.CanConnect ? 1 : 0)
+            .ThenByDescending(c => c.TcpReachable ? 1 : 0)
+            .ThenByDescending(c => c.QuicAvailable ? 1 : 0)
+            .ThenByDescending(c => c.Beacon.LastSeen)
+            .ToList();
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<MasterCandidate>();
+        foreach (var item in ranked)
+        {
+            // 同一主站可能经多个网卡返回多条 beacon；MasterId 为空时退化为端点去重。
+            var key = string.IsNullOrWhiteSpace(item.Beacon.MasterId)
+                ? item.Beacon.EndpointText
+                : item.Beacon.MasterId;
+            if (seen.Add(key))
+            {
+                result.Add(item);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>打印扫描结果摘要；同一批地址只打印一次，避免每轮扫描刷屏。</summary>
+    private static void WriteDiscoverySummary(IReadOnlyList<MasterCandidate> ranked)
+    {
+        if (ranked.Count == 0)
+        {
+            return;
+        }
+
+        var connectable = ranked.Count(c => c.CanConnect);
+        var details = string.Join("、", ranked.Take(5).Select(c =>
+            $"{c.Beacon.Name}({c.Beacon.Host}:{c.Beacon.Port}{(c.CanConnect ? string.Empty : "，TCP 不可达")})"));
+        var more = ranked.Count > 5 ? " …" : string.Empty;
+        var tip = connectable == 0
+            ? "；这些地址均无法建立连接，请检查主站 TCP 端口、防火墙或虚拟网卡/NAT 地址"
+            : string.Empty;
+
+        var summary = $"扫描到 {ranked.Count} 个主站：{details}{more}；其中 {connectable} 个可连接{tip}。";
+        if (string.Equals(summary, _lastDiscoverySummary, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastDiscoverySummary = summary;
+        Write(summary);
     }
 
     /// <summary>创建从站代理并连接主站；成功返回 true，失败打印原因返回 false。</summary>

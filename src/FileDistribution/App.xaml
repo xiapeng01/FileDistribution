@@ -12,6 +12,7 @@
             <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
             <common:InverseBoolToVisibilityConverter x:Key="InverseBoolToVisibility" />
             <common:NonEmptyStringToVisibilityConverter x:Key="NonEmptyToVisibility" />
+            <common:StageToBrushConverter x:Key="StageToBrush" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

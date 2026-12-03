@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Windows;
 using FileDistribution.Common;
 
 namespace FileDistribution.Services;
@@ -58,21 +57,10 @@ public sealed class LogService
     public void Error(string message) => Write(LogLevel.Error, message);
 
     public void Write(LogLevel level, string message)
+        => UiDispatcher.Post(() => WriteCore(level, message));
+
+    private void WriteCore(LogLevel level, string message)
     {
-        if (Application.Current is { } app && !app.Dispatcher.CheckAccess())
-        {
-            try
-            {
-                app.Dispatcher.BeginInvoke(() => Write(level, message));
-            }
-            catch
-            {
-                // 应用正在退出时忽略。
-            }
-
-            return;
-        }
-
         lock (_gate)
         {
             var entry = new LogEntry(level, message);

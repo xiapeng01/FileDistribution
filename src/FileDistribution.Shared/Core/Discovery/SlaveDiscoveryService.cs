@@ -246,6 +246,7 @@ public sealed class SlaveDiscoveryService : IAsyncDisposable
                         SlaveCount = beacon.SlaveCount,
                         QuicPort = beacon.QuicPort,
                         QuicThumbprint = beacon.QuicThumbprint,
+                        Hosts = beacon.Hosts?.ToList() ?? new List<string>(),
                         LastSeen = DateTime.Now
                     });
                 }
@@ -317,6 +318,7 @@ public sealed class SlaveDiscoveryService : IAsyncDisposable
                     SlaveCount = beacon.SlaveCount,
                     QuicPort = beacon.QuicPort,
                     QuicThumbprint = beacon.QuicThumbprint,
+                    Hosts = beacon.Hosts?.ToList() ?? new List<string>(),
                     LastSeen = DateTime.Now
                 };
             }
