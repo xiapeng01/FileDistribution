@@ -4,6 +4,7 @@ using System.Net.Quic;
 using System.Net.Sockets;
 using FileDistribution.Core.Discovery;
 using FileDistribution.Core.Protocol;
+using FileDistribution.Core.Remote;
 using FileDistribution.Core.Transport;
 using FileDistribution.Services;
 
@@ -22,9 +23,31 @@ public sealed class MasterServer : IAsyncDisposable
     private Task? _acceptTask;
     private Task? _heartbeatTask;
 
+    /// <summary>远程桌面画面通道的接收端（独立的 UDP 端口）。</summary>
+    private RdUdpReceiver? _rdReceiver;
+
+    /// <summary>远程桌面会话：会话标识 → 对应的从站连接。</summary>
+    private readonly Dictionary<ushort, SlaveConnection> _rdSessions = new();
+
+    /// <summary>远程桌面会话：从站标识 → 当前会话标识（同一从站同时只允许一个远程桌面会话）。</summary>
+    private readonly Dictionary<string, ushort> _rdBySlave = new();
+
+    /// <summary>远程桌面会话标识分配器。</summary>
+    private ushort _nextRdSessionId = 1;
+
+    /// <summary>访问密钥：为空表示不校验（从站连接时必须出示匹配的密钥）。</summary>
+    private string _accessKey = string.Empty;
+
     public MasterServer(LogService log)
     {
         _log = log;
+    }
+
+    /// <summary>访问密钥：从站连接时必须出示匹配的密钥；为空表示不校验。</summary>
+    public string AccessKey
+    {
+        get => _accessKey;
+        set => _accessKey = value ?? string.Empty;
     }
 
     public string MasterId { get; } = Guid.NewGuid().ToString("N");
@@ -43,12 +66,27 @@ public sealed class MasterServer : IAsyncDisposable
     /// <summary>QUIC 证书指纹（经发现应答下发给从站做固定校验）。</summary>
     public string? QuicThumbprint { get; private set; }
 
+    /// <summary>远程桌面画面通道实际监听的 UDP 端口；0 表示未启用。</summary>
+    public int RemoteDesktopPort { get; private set; }
+
+    /// <summary>远程桌面画面通道启动失败时的原因说明（null 表示正常）。</summary>
+    public string? RemoteDesktopError { get; private set; }
+
+    /// <summary>远程桌面是否可用（画面通道已监听）。</summary>
+    public bool RemoteDesktopEnabled => RemoteDesktopPort > 0;
+
     public event Action<SlaveConnection>? SessionAdded;
 
     public event Action<SlaveConnection>? SessionRemoved;
 
     /// <summary>从站上报了接收目录状态等通知。</summary>
     public event Action<SlaveConnection>? SessionNotified;
+
+    /// <summary>收到从站的远程桌面画面帧（参数：会话标识、从站、画面宽、画面高、JPEG 数据）。</summary>
+    public event Action<ushort, SlaveConnection, int, int, byte[]>? RemoteDesktopFrameReceived;
+
+    /// <summary>远程桌面会话状态变化（参数：会话标识、从站、是否开启）。</summary>
+    public event Action<ushort, SlaveConnection, bool>? RemoteDesktopSessionChanged;
 
     public int SessionCount
     {
@@ -69,7 +107,7 @@ public sealed class MasterServer : IAsyncDisposable
         }
     }
 
-    public async Task StartAsync(int tcpPort, int discoveryPort)
+    public async Task StartAsync(int tcpPort, int discoveryPort, int remoteDesktopPort = AppSettings.RemoteDesktopPortDisabled)
     {
         if (IsRunning)
         {
@@ -137,8 +175,192 @@ public sealed class MasterServer : IAsyncDisposable
             _log.Warn($"UDP 发现端口 {discoveryPort} 不可用：{ex.Message}");
         }
 
+        // 远程桌面画面通道：独立的 UDP 端口。软失败——起不来只影响远程桌面功能，
+        // 不应阻断主站的文件分发与脚本下发。
+        StartRemoteDesktop(remoteDesktopPort);
+
         _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
         _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(_cts.Token));
+    }
+
+    /// <summary>启动远程桌面画面通道监听。</summary>
+    private void StartRemoteDesktop(int configuredPort)
+    {
+        RemoteDesktopError = null;
+        RemoteDesktopPort = 0;
+
+        if (configuredPort == AppSettings.RemoteDesktopPortDisabled)
+        {
+            return;
+        }
+
+        // 自动协商：从起始端口向上扫描第一个能绑定的端口。
+        var candidates = configuredPort == AppSettings.RemoteDesktopPortAuto
+            ? Enumerable.Range(AppSettings.RemoteDesktopPortScanStart, 200)
+            : [configuredPort];
+
+        foreach (var port in candidates)
+        {
+            try
+            {
+                var receiver = new RdUdpReceiver(port);
+                receiver.FrameReceived += OnRdFrameReceived;
+                receiver.Faulted += message => _log.Warn(message);
+                receiver.Start();
+
+                _rdReceiver = receiver;
+                RemoteDesktopPort = receiver.Port;
+                _log.Info($"远程桌面画面通道已启动（UDP {receiver.Port}）。");
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"远程桌面 UDP 端口 {port} 不可用：{ex.Message}");
+            }
+        }
+
+        RemoteDesktopError = configuredPort == AppSettings.RemoteDesktopPortAuto
+            ? $"未能找到可用的 UDP 端口（从 {AppSettings.RemoteDesktopPortScanStart} 起扫描 200 个均失败）。"
+            : $"远程桌面 UDP 端口 {configuredPort} 不可用。";
+        _log.Warn(RemoteDesktopError);
+    }
+
+    /// <summary>
+    /// 为指定从站开启远程桌面会话。
+    /// 会话标识由主站分配，通过握手后的可靠连接（TCP）下发给从站；
+    /// 从站据此把画面帧用 UDP 推回来（可丢帧，丢旧保新）。
+    /// </summary>
+    public async Task<ushort?> OpenRemoteDesktopAsync(SlaveConnection session, int qualityIndex,
+        CancellationToken cancellationToken = default)
+    {
+        if (!RemoteDesktopEnabled)
+        {
+            _log.Warn("远程桌面未启用（画面通道未启动），无法开启会话。");
+            return null;
+        }
+
+        // 同一从站同时只允许一个远程桌面会话：先关掉旧的。
+        await CloseRemoteDesktopAsync(session, cancellationToken).ConfigureAwait(false);
+
+        ushort sessionId;
+        lock (_sync)
+        {
+            sessionId = _nextRdSessionId++;
+            if (_nextRdSessionId == 0)
+            {
+                _nextRdSessionId = 1;
+            }
+
+            _rdSessions[sessionId] = session;
+            _rdBySlave[session.Id] = sessionId;
+        }
+
+        try
+        {
+            await session.SendAsync(new Envelope
+            {
+                Type = MessageTypes.RemoteDesktopOpen,
+                Accepted = true,
+                MasterId = MasterId,
+                MasterName = Name,
+                // 画面通道端口：主站监听、从站推流。
+                RemoteDesktopPort = RemoteDesktopPort,
+                Quality = qualityIndex,
+                RdSessionId = sessionId
+            }, default, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            lock (_sync)
+            {
+                _rdSessions.Remove(sessionId);
+                _rdBySlave.Remove(session.Id);
+            }
+
+            _log.Warn($"开启 {session.Name} 的远程桌面失败：{ex.Message}");
+            return null;
+        }
+
+        RemoteDesktopSessionChanged?.Invoke(sessionId, session, true);
+        _log.Success($"已开启 {session.Name} 的远程桌面（会话 {sessionId}，UDP {RemoteDesktopPort}）。");
+        return sessionId;
+    }
+
+    /// <summary>关闭指定从站的远程桌面会话（若已开启）。</summary>
+    public async Task CloseRemoteDesktopAsync(SlaveConnection session, CancellationToken cancellationToken = default)
+    {
+        ushort sessionId;
+        lock (_sync)
+        {
+            if (!_rdBySlave.TryGetValue(session.Id, out sessionId))
+            {
+                return;
+            }
+
+            _rdBySlave.Remove(session.Id);
+            _rdSessions.Remove(sessionId);
+        }
+
+        try
+        {
+            await session.SendAsync(new Envelope
+            {
+                Type = MessageTypes.RemoteDesktopClose,
+                RdSessionId = sessionId
+            }, default, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 连接可能已断开，忽略。
+        }
+
+        RemoteDesktopSessionChanged?.Invoke(sessionId, session, false);
+    }
+
+    /// <summary>
+    /// 向从站转发一个输入事件。
+    /// 输入事件走现有的 TCP 可靠连接——一次点击丢失等于"点了没反应"，不能容忍。
+    /// </summary>
+    public async Task SendRemoteDesktopInputAsync(SlaveConnection session, RdInputEvent input,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await session.SendAsync(new Envelope
+            {
+                Type = MessageTypes.InputEvent,
+                RdSessionId = GetRdSessionId(session)
+            }, input.ToPayload(), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"向 {session.Name} 转发输入事件失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>取从站当前的远程桌面会话标识；未开启时返回 0。</summary>
+    public ushort GetRdSessionId(SlaveConnection session)
+    {
+        lock (_sync)
+        {
+            return _rdBySlave.TryGetValue(session.Id, out var id) ? id : (ushort)0;
+        }
+    }
+
+    /// <summary>收到画面帧：按会话标识找到对应从站并转发给界面。</summary>
+    private void OnRdFrameReceived(ushort sessionId, int width, int height, byte[] jpeg)
+    {
+        SlaveConnection? session;
+        lock (_sync)
+        {
+            if (!_rdSessions.TryGetValue(sessionId, out session))
+            {
+                // 会话已关闭，丢弃这一帧。
+                return;
+            }
+        }
+
+        RemoteDesktopFrameReceived?.Invoke(sessionId, session, width, height, jpeg);
     }
 
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
@@ -255,6 +477,21 @@ public sealed class MasterServer : IAsyncDisposable
                 return;
             }
 
+            // 访问密钥校验：主站配置了密钥时，从站必须出示匹配的密钥。
+            // 否则局域网内任意程序都能冒充从站接入，开启远程桌面后更可反向接管主站。
+            if (!string.IsNullOrEmpty(_accessKey) &&
+                !string.Equals(hello.AccessKey, _accessKey, StringComparison.Ordinal))
+            {
+                _log.Warn($"拒绝了一个访问密钥不正确的连接（来自 {remote}）。");
+                await channel.SendAsync(new Envelope
+                {
+                    Type = MessageTypes.HelloAck,
+                    Accepted = false,
+                    Reason = "访问密钥不正确。"
+                }, default, CancellationToken.None).ConfigureAwait(false);
+                return;
+            }
+
             connection = new SlaveConnection(channel, hello, remote, abortTransport);
 
             SlaveConnection? duplicate = null;
@@ -282,7 +519,9 @@ public sealed class MasterServer : IAsyncDisposable
                 Accepted = true,
                 MasterId = MasterId,
                 MasterName = Name,
-                Port = Port
+                Port = Port,
+                // 下发远程桌面画面通道的 UDP 端口：从站拿到后建立独立的推流连接。
+                RemoteDesktopPort = RemoteDesktopPort
             }, default, cancellationToken).ConfigureAwait(false);
 
             SessionAdded?.Invoke(connection);
@@ -491,6 +730,30 @@ public sealed class MasterServer : IAsyncDisposable
         QuicThumbprint = null;
         _beacon?.Stop();
         _beacon = null;
+
+        // 关闭远程桌面画面通道并清空会话表。
+        var rdReceiver = _rdReceiver;
+        _rdReceiver = null;
+        if (rdReceiver is not null)
+        {
+            try
+            {
+                rdReceiver.FrameReceived -= OnRdFrameReceived;
+                await rdReceiver.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // 忽略。
+            }
+        }
+
+        RemoteDesktopPort = 0;
+
+        lock (_sync)
+        {
+            _rdSessions.Clear();
+            _rdBySlave.Clear();
+        }
 
         foreach (var session in GetSessions())
         {

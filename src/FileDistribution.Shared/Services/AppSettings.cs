@@ -14,9 +14,20 @@ public enum RunRole
 /// <summary>持久化到 %AppData%\FileDistribution\settings.json 的配置。</summary>
 public sealed class AppSettings : ObservableObject
 {
+    /// <summary>远程桌面端口：自动协商（主站自行挑选空闲 UDP 端口）。</summary>
+    public const int RemoteDesktopPortAuto = -1;
+
+    /// <summary>远程桌面端口：禁用。</summary>
+    public const int RemoteDesktopPortDisabled = 0;
+
+    /// <summary>远程桌面端口自动协商的起始端口（依次向上扫描）。</summary>
+    public const int RemoteDesktopPortScanStart = 5179;
+
     private RunRole _role = RunRole.Slave;
     private int _tcpPort = 5177;
     private int _discoveryPort = 5178;
+    private int _remoteDesktopPort = RemoteDesktopPortAuto;
+    private string _accessKey = string.Empty;
     private string _sourceDirectory = string.Empty;
     private List<SourceDirectorySetting> _sourceDirectories = new();
     private string _targetDirectory = string.Empty;
@@ -53,6 +64,28 @@ public sealed class AppSettings : ObservableObject
     {
         get => _discoveryPort;
         set => SetProperty(ref _discoveryPort, value);
+    }
+
+    /// <summary>
+    /// 主站：远程桌面的独立 UDP 端口。
+    /// 0 = 禁用；-1 = 自动协商（从 <see cref="RemoteDesktopPortScanStart"/> 起扫描空闲端口）；
+    /// &gt; 0 = 固定端口。实际使用的端口会通过握手应答下发给从站。
+    /// </summary>
+    public int RemoteDesktopPort
+    {
+        get => _remoteDesktopPort;
+        set => SetProperty(ref _remoteDesktopPort, value);
+    }
+
+    /// <summary>
+    /// 主站：从站连接时必须出示的访问密钥；为空表示不校验。
+    /// 未设置密钥时，局域网内任何能连上 TCP 端口的程序都可以冒充从站连接，
+    /// 开启远程桌面后更可接管从站桌面——生产环境建议务必设置。
+    /// </summary>
+    public string AccessKey
+    {
+        get => _accessKey;
+        set => SetProperty(ref _accessKey, value ?? string.Empty);
     }
 
     /// <summary>主站：需要分发的目录。</summary>
@@ -170,7 +203,7 @@ public sealed class AppSettings : ObservableObject
         set => SetProperty(ref _commandScripts, value);
     }
 
-    /// <summary>主站：分发前清空从站目标目录内容（前置脚本结束后、发送压缩包前）。</summary>
+    /// <summary>主站：分发时清空从站目标目录内容（从站接收完成并校验通过后、解压替换前）。</summary>
     public bool ClearTargetBeforeDeploy
     {
         get => _clearTargetBeforeDeploy;
@@ -192,6 +225,8 @@ public sealed class AppSettings : ObservableObject
         Role = Role,
         TcpPort = TcpPort,
         DiscoveryPort = DiscoveryPort,
+        RemoteDesktopPort = RemoteDesktopPort,
+        AccessKey = AccessKey,
         SourceDirectory = SourceDirectory,
         SourceDirectories = SourceDirectories.Select(item => item.Clone()).ToList(),
         TargetDirectory = TargetDirectory,
@@ -218,6 +253,8 @@ public sealed class AppSettings : ObservableObject
         Role = other.Role;
         TcpPort = other.TcpPort;
         DiscoveryPort = other.DiscoveryPort;
+        RemoteDesktopPort = other.RemoteDesktopPort;
+        AccessKey = other.AccessKey;
         SourceDirectory = other.SourceDirectory;
         SourceDirectories = other.SourceDirectories.Select(item => item.Clone()).ToList();
         TargetDirectory = other.TargetDirectory;

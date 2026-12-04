@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Threading;
 using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
+using FileDistribution.Core.Remote;
 using FileDistribution.Services;
 using FileDistribution.ViewModels;
 using FileDistribution.Views;
@@ -17,6 +18,9 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // 远程桌面：尽早启用 Per-Monitor DPI 感知，否则采集到的画面会被降采样。
+        RdScreenCapture.EnsureDpiAwareness();
 
         // 共享层不引用 WPF，由 GUI 宿主注入 UI 线程封送器（控制台从站不注入）。
         UiDispatcher.PostAction = callback =>

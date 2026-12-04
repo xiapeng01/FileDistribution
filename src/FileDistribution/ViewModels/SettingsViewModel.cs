@@ -126,6 +126,35 @@ public sealed class SettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>访问密钥：主站要求从站出示的密钥；为空表示不校验。</summary>
+    public string AccessKeyText
+    {
+        get => _draft.AccessKey;
+        set
+        {
+            _draft.AccessKey = value ?? string.Empty;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// 主站：远程桌面的独立 UDP 端口。
+    /// 0 = 禁用；-1 = 自动协商（从 5179 起扫描空闲端口）；&gt; 0 = 固定端口。
+    /// </summary>
+    public string RemoteDesktopPortText
+    {
+        get => _draft.RemoteDesktopPort.ToString();
+        set
+        {
+            if (int.TryParse(value, out var port))
+            {
+                _draft.RemoteDesktopPort = port;
+            }
+
+            OnPropertyChanged();
+        }
+    }
+
     public string ScanIntervalText
     {
         get => _draft.ScanIntervalSeconds.ToString();

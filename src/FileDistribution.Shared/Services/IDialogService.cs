@@ -16,6 +16,9 @@ public interface IDialogService
     /// <summary>打开指定从站的双向文件传输窗口（模态，关闭后返回）。</summary>
     void ShowFileTransfer(SlaveConnection slave);
 
+    /// <summary>打开指定从站的远程桌面窗口（模态，关闭后返回）。</summary>
+    void ShowRemoteDesktop(MasterServer server, SlaveConnection slave, LogService log);
+
     /// <summary>弹出文本输入框；取消返回 null。</summary>
     string? PromptText(string title, string label, string? initialValue);
 

@@ -133,7 +133,7 @@
                         <TextBlock Text="{Binding SourceDirectoryCountText}" Style="{StaticResource Caption}" />
                     </DockPanel>
 
-                    <CheckBox Content="分发前清空目标目录（前置脚本结束后、发送压缩包前清空从站接收目录内容；驱动器根目录受保护）"
+                    <CheckBox Content="分发时清空目标目录（从站接收完成并校验通过后、清空从站接收目录内容；驱动器根目录受保护）"
                               Style="{StaticResource ThemeCheckBox}"
                               IsChecked="{Binding ClearTargetBeforeDeploy, Mode=TwoWay}"
                               Margin="0,12,0,0" />
@@ -492,6 +492,11 @@
                                                         ToolTip="{Binding UpgradeHint}"
                                                         Visibility="{Binding NeedsUpgrade, Converter={StaticResource BoolToVisibility}}"
                                                         Command="{Binding DataContext.UpgradeSlaveCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}" />
+                                                <Button Content="远程桌面" Style="{StaticResource SecondaryButton}"
+                                                        Padding="12,6" FontSize="12" Margin="0,0,6,0"
+                                                        ToolTip="查看并操作从站的桌面（画面走独立的 UDP 通道）"
+                                                        Command="{Binding DataContext.RemoteDesktopCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}" />
                                                 <Button Content="文件传输" Style="{StaticResource SecondaryButton}"
                                                         Padding="12,6" FontSize="12" Margin="0,0,6,0"

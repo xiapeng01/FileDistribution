@@ -66,6 +66,17 @@ public sealed class DialogService : IDialogService
         window.ShowDialog();
     }
 
+    public void ShowRemoteDesktop(MasterServer server, SlaveConnection slave, LogService log)
+    {
+        var viewModel = new RemoteDesktopViewModel(server, slave, log);
+        var window = new RemoteDesktopWindow(viewModel)
+        {
+            Owner = Application.Current?.MainWindow
+        };
+
+        window.ShowDialog();
+    }
+
     public string AskScriptDecision(string slaveName, string stageName, string output)
     {
         var window = new ScriptDecisionWindow(slaveName, stageName, output)

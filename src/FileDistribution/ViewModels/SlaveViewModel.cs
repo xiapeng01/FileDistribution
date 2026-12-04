@@ -819,7 +819,11 @@ public sealed class SlaveViewModel : ObservableObject
         StatusText = automatic ? $"正在自动连接 {beacon.Name}…" : $"正在连接 {beacon.Name}…";
         StatusDetail = beacon.EndpointText;
 
-        var agent = new SlaveAgent(_log) { TargetDirectory = _settings.TargetDirectory };
+        var agent = new SlaveAgent(_log)
+        {
+            TargetDirectory = _settings.TargetDirectory,
+            AccessKey = _settings.AccessKey
+        };
         agent.StageChanged += (stage, percent, detail) =>
             UiDispatcher.Post(() => OnAgentStageChanged(agent, stage, percent, detail));
         agent.JobCompleted += (success, message) =>

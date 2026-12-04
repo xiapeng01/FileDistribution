@@ -10,5 +10,9 @@
     <AssemblyName>FileDistribution.Shared</AssemblyName>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- 远程桌面：从站侧采集桌面画面并编码为 JPEG（压缩率可调）。 -->
+    <PackageReference Include="System.Drawing.Common" Version="10.0.0" />
+  </ItemGroup>
 
 </Project>

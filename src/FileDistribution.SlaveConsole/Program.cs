@@ -5,6 +5,7 @@ using FileDistribution.Common;
 using FileDistribution.Core;
 using FileDistribution.Core.Deployment;
 using FileDistribution.Core.Discovery;
+using FileDistribution.Core.Remote;
 using FileDistribution.Core.Slave;
 using FileDistribution.Core.Transport;
 using FileDistribution.Services;
@@ -29,6 +30,9 @@ internal static class Program
     private const string ResumeFileName = "upgrade-resume.json";
     private const int ResumeMaxFailures = 3;
     private const int ManualChoiceSeconds = 20;
+
+    /// <summary>访问密钥参数名：--access-key &lt;密钥&gt;。</summary>
+    private const string AccessKeyArgument = "--access-key";
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan ReScanDelayAfterKick = TimeSpan.FromSeconds(60);
@@ -39,6 +43,7 @@ internal static class Program
     private static bool _autoStart;
     private static bool _resumeUpgrade;
     private static string? _lastDiscoverySummary;
+    private static string _accessKey = string.Empty;
 
     /// <summary>升级重启恢复信息；只在 --resume-upgrade 时读取一次，读取后立即删除。</summary>
     private sealed class UpgradeResumeState
@@ -56,9 +61,34 @@ internal static class Program
         public DateTime SavedAtUtc { get; set; }
     }
 
+    /// <summary>读取 --access-key 参数；未提供时返回空字符串（不校验）。</summary>
+    private static string ReadAccessKeyArgument(string[] args)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (!args[i].Equals(AccessKeyArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                return args[i + 1];
+            }
+
+            Write($"参数 {AccessKeyArgument} 缺少密钥值。");
+            return string.Empty;
+        }
+
+        return string.Empty;
+    }
+
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+
+        // 远程桌面：尽早启用 Per-Monitor DPI 感知，否则采集到的画面会被降采样。
+        RdScreenCapture.EnsureDpiAwareness();
 
         _autoStart = args.Any(arg => arg.Equals("--auto", StringComparison.OrdinalIgnoreCase));
         _resumeUpgrade = args.Any(arg => arg.Equals(ResumeArgument, StringComparison.OrdinalIgnoreCase));
@@ -67,6 +97,9 @@ internal static class Program
             // 升级重启属于无人值守恢复：跳过全部输入，直接重连升级前的主站。
             _autoStart = true;
         }
+
+        // --access-key <密钥>：主站设置了访问密钥时必须提供，否则连接会被拒绝。
+        _accessKey = ReadAccessKeyArgument(args);
 
         // --admin：以管理员权限运行。脚本由本进程派生的 cmd.exe 执行，会继承本进程的访问令牌，
         // 因此从站提权后主站下发的脚本即拥有管理员权限。已是管理员时直接继续运行。
@@ -741,6 +774,7 @@ internal static class Program
         {
             TargetDirectory = targetDirectory,
             ClientType = "console",
+            AccessKey = _accessKey,
             UpgradeRestartArguments = [ResumeArgument]
         };
         _activeAgent = agent;

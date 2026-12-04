@@ -1,0 +1,616 @@
+using System.Diagnostics;
+using System.IO;
+using System.Windows.Input;
+using System.Windows.Media.Imaging;
+using FileDistribution.Common;
+using FileDistribution.Core.Master;
+using FileDistribution.Core.Remote;
+using FileDistribution.Services;
+
+namespace FileDistribution.ViewModels;
+
+/// <summary>远程桌面窗口的视图模型：显示从站画面并把本地鼠标键盘操作转发过去。</summary>
+public sealed class RemoteDesktopViewModel : ObservableObject
+{
+    private readonly MasterServer _server;
+    private readonly SlaveConnection _slave;
+    private readonly LogService _log;
+    private ushort _sessionId;
+
+    /// <summary>帧率统计用的时钟。</summary>
+    private readonly Stopwatch _fpsClock = Stopwatch.StartNew();
+
+    /// <summary>上一帧到达时刻（毫秒），用于计算帧率。</summary>
+    private long _lastFrameTicks;
+
+    private BitmapSource? _frame;
+    private string _statusText = "正在连接…";
+    private string _infoText = string.Empty;
+    private int _qualityIndex = 1;
+    private long _frameBytes;
+    private double _fps;
+    private bool _controlEnabled = true;
+
+    /// <summary>拖放传送是否进行中（避免重复触发）。</summary>
+    private bool _dropInProgress;
+
+    /// <summary>是否正在切换会话（切画质时会先关旧会话再开新会话）。</summary>
+    private bool _switchingSession;
+
+    /// <summary>鼠标是否位于远程桌面画面范围内。</summary>
+    private bool _mouseOverScreen;
+
+    /// <summary>是否启用系统级键盘屏蔽（拦截本机 Alt+Tab / Win 等系统快捷键）。</summary>
+    private bool _keyboardExclusive = true;
+
+    /// <summary>系统级键盘屏蔽是否可用（低级键盘钩子能否成功安装）。</summary>
+    private bool _keyboardExclusiveAvailable = true;
+
+    /// <summary>
+    /// 已转发按下、但尚未收到抬起事件的按键。
+    ///
+    /// 值为该键的"扩展键标志"——抬起事件必须用与按下时相同的标志，
+    /// 否则远端注入的抬起会落到另一个键上（例如方向键被当成数字键盘）。
+    /// </summary>
+    private readonly Dictionary<int, bool> _heldKeys = new();
+
+    public RemoteDesktopViewModel(MasterServer server, SlaveConnection slave, LogService log)
+    {
+        _server = server;
+        _slave = slave;
+        _log = log;
+
+        CloseCommand = new RelayCommand(Close);
+        ToggleControlCommand = new RelayCommand(ToggleControl);
+        QualityCommand = new RelayCommand(ChangeQuality);
+        SendTextCommand = new RelayCommand(SendText);
+    }
+
+    public SlaveConnection Slave => _slave;
+
+    public string Title => $"远程桌面 — {_slave.Name}（{_slave.MachineName}）";
+
+    /// <summary>画质档位名称列表。</summary>
+    public IReadOnlyList<string> QualityNames { get; } = RdQualityPreset.Presets.Select(p => p.Name).ToList();
+
+    /// <summary>当前画面。</summary>
+    public BitmapSource? Frame
+    {
+        get => _frame;
+        private set => SetProperty(ref _frame, value);
+    }
+
+    public string StatusText
+    {
+        get => _statusText;
+        private set => SetProperty(ref _statusText, value);
+    }
+
+    /// <summary>分辨率/带宽/帧率等信息。</summary>
+    public string InfoText
+    {
+        get => _infoText;
+        private set => SetProperty(ref _infoText, value);
+    }
+
+    /// <summary>当前画质档位序号。</summary>
+    public int QualityIndex
+    {
+        get => _qualityIndex;
+        set => SetProperty(ref _qualityIndex, value);
+    }
+
+    /// <summary>是否把本地操作转发到从站。</summary>
+    public bool ControlEnabled
+    {
+        get => _controlEnabled;
+        private set
+        {
+            if (SetProperty(ref _controlEnabled, value))
+            {
+                OnPropertyChanged(nameof(ControlHint));
+            }
+        }
+    }
+
+    public string ControlHint => ControlEnabled ? "正在控制从站桌面" : "已暂停控制（画面仍在接收）";
+
+    /// <summary>
+    /// 鼠标是否位于远程桌面画面范围内。
+    ///
+    /// 为 true 时键盘按键才会转发到从站：鼠标停在画面里才表示"正在操作远程桌面"；
+    /// 鼠标移开（去点工具栏、文本框等）后按键留在本地，避免误操作远端。
+    /// </summary>
+    public bool MouseOverScreen
+    {
+        get => _mouseOverScreen;
+        private set
+        {
+            if (SetProperty(ref _mouseOverScreen, value))
+            {
+                OnPropertyChanged(nameof(KeyboardHint));
+            }
+        }
+    }
+
+    /// <summary>键盘提示：说明当前按键会发往哪里。</summary>
+    public string KeyboardHint
+    {
+        get
+        {
+            if (!ControlEnabled)
+            {
+                return "已暂停控制";
+            }
+
+            if (!KeyboardExclusiveAvailable)
+            {
+                return "系统级键盘屏蔽不可用（仅转发到从站）";
+            }
+
+            if (!MouseOverScreen)
+            {
+                return "鼠标移入画面后键盘输入到从站";
+            }
+
+            return KeyboardExclusive
+                ? "键盘已输入到从站（本机键盘已屏蔽，移出画面可恢复）"
+                : "键盘已输入到从站";
+        }
+    }
+
+    /// <summary>
+    /// 是否启用系统级键盘屏蔽。
+    ///
+    /// 开启后，鼠标位于远程桌面画面范围内时，本机的键盘输入会被系统级钩子拦截：
+    /// 既不会作用到本机窗口（包括 Alt+Tab、Win 等系统快捷键），也不会误触发本机按钮；
+    /// 按键只会转发给从站。
+    ///
+    /// 关闭时退回到窗口级转发（本机仍会收到按键，只是不会触发系统快捷键）。
+    /// </summary>
+    public bool KeyboardExclusive
+    {
+        get => _keyboardExclusive;
+        set
+        {
+            if (SetProperty(ref _keyboardExclusive, value))
+            {
+                OnPropertyChanged(nameof(KeyboardHint));
+
+                // 关闭屏蔽时，若此前有键被按下，必须补发抬起，否则远端会残留"按住不放"。
+                if (!value)
+                {
+                    ReleaseHeldKeys();
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 系统级键盘屏蔽是否可用。
+    ///
+    /// 低级键盘钩子安装失败时（例如被安全软件拦截），退回到"只转发不屏蔽"模式，
+    /// 并在界面上说明，避免用户以为本机键盘已经被屏蔽。
+    /// </summary>
+    public bool KeyboardExclusiveAvailable
+    {
+        get => _keyboardExclusiveAvailable;
+        private set
+        {
+            if (SetProperty(ref _keyboardExclusiveAvailable, value))
+            {
+                OnPropertyChanged(nameof(KeyboardHint));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 设置鼠标是否在画面范围内（由窗口在鼠标移动时调用）。
+    /// </summary>
+    public void SetMouseOverScreen(bool value) => MouseOverScreen = value;
+
+    /// <summary>由窗口反馈系统级键盘钩子的安装结果。</summary>
+    public void SetKeyboardExclusiveAvailable(bool available)
+    {
+        KeyboardExclusiveAvailable = available;
+
+        if (!available)
+        {
+            // 装不上钩子就无法真正屏蔽本机键盘，直接把开关置回关闭，避免界面与实际不符。
+            KeyboardExclusive = false;
+        }
+    }
+
+    public ICommand CloseCommand { get; }
+
+    public ICommand ToggleControlCommand { get; }
+
+    /// <summary>切换画质档位（参数为档位序号）。</summary>
+    public ICommand QualityCommand { get; }
+
+    /// <summary>向从站发送文本（参数为文本内容）。</summary>
+    public ICommand SendTextCommand { get; }
+
+    /// <summary>由窗口在关闭时调用：关闭会话并解绑事件。</summary>
+    public async Task ShutdownAsync()
+    {
+        _server.RemoteDesktopFrameReceived -= OnFrameReceived;
+        _server.RemoteDesktopSessionChanged -= OnSessionChanged;
+
+        // 关闭前释放仍按住的键。
+        ReleaseHeldKeys();
+
+        try
+        {
+            await _server.CloseRemoteDesktopAsync(_slave).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 忽略关闭异常。
+        }
+    }
+
+    /// <summary>开启会话并订阅画面事件。</summary>
+    public async Task StartAsync()
+    {
+        _server.RemoteDesktopFrameReceived += OnFrameReceived;
+        _server.RemoteDesktopSessionChanged += OnSessionChanged;
+
+        // 开启过程中主站会先关闭同一从站的旧会话，此时不应提示"会话已结束"。
+        _switchingSession = true;
+        ushort? sessionId;
+        try
+        {
+            sessionId = await _server.OpenRemoteDesktopAsync(_slave, _qualityIndex).ConfigureAwait(false);
+        }
+        finally
+        {
+            _switchingSession = false;
+        }
+
+        if (sessionId is null)
+        {
+            StatusText = "开启远程桌面失败：主站未启用远程桌面画面通道。";
+            _log.Warn($"开启 {_slave.Name} 的远程桌面失败。");
+            return;
+        }
+
+        _sessionId = sessionId.Value;
+        StatusText = "正在接收画面…";
+    }
+
+    /// <summary>收到一帧画面。</summary>
+    private void OnFrameReceived(ushort sessionId, SlaveConnection slave, int width, int height, byte[] jpeg)
+    {
+        // 用主站侧的权威会话号判断，避免本地副本尚未赋值时把首帧丢掉。
+        if (sessionId != _server.GetRdSessionId(_slave) || !ReferenceEquals(slave, _slave))
+        {
+            return;
+        }
+
+        UiDispatcher.Post(() =>
+        {
+            try
+            {
+                Frame = DecodeJpeg(jpeg);
+
+                _frameBytes = jpeg.Length;
+                UpdateFps();
+                InfoText = $"{width}×{height} · {_frameBytes / 1024.0:F0} KB/帧 · {_fps:F1} fps";
+                StatusText = "画面接收正常";
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"画面解码失败：{ex.Message}";
+                _log.Warn($"解码 {_slave.Name} 的远程桌面画面失败：{ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>
+    /// 把一帧 JPEG 解码为可显示的位图。
+    ///
+    /// 注意：解码器只能对"含有效 JPEG 数据"的流创建——用空流创建会抛
+    /// <c>NotSupportedException</c>（"未找到适用于完成此操作的图像处理组件。"），
+    /// 因此这里用局部变量构造，绝不放在字段初始化器里。
+    ///
+    /// 解码后立即 <c>Freeze()</c>，让位图脱离解码器与流独立存在，
+    /// 之后即可释放流并避免跨线程访问问题。
+    /// </summary>
+    private static BitmapSource? DecodeJpeg(byte[] jpeg)
+    {
+        using var stream = new MemoryStream(jpeg, writable: false);
+        var decoder = new JpegBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        var frame = decoder.Frames[0];
+        frame.Freeze();
+        return frame;
+    }
+
+    /// <summary>更新帧率统计（按实际到达间隔做指数平滑）。</summary>
+    private void UpdateFps()
+    {
+        var now = _fpsClock.ElapsedMilliseconds;
+        if (_lastFrameTicks != 0)
+        {
+            var interval = now - _lastFrameTicks;
+            if (interval > 0)
+            {
+                var instant = 1000.0 / interval;
+                _fps = _fps <= 0 ? instant : (_fps * 0.7 + instant * 0.3);
+            }
+        }
+
+        _lastFrameTicks = now;
+    }
+
+    /// <summary>会话状态变化。</summary>
+    private void OnSessionChanged(ushort sessionId, SlaveConnection slave, bool opened)
+    {
+        if (!ReferenceEquals(slave, _slave))
+        {
+            return;
+        }
+
+        if (opened)
+        {
+            _sessionId = sessionId;
+            return;
+        }
+
+        // 切换画质时会先关旧会话再开新会话，此时不应提示"会话已结束"。
+        if (_switchingSession)
+        {
+            return;
+        }
+
+        UiDispatcher.Post(() =>
+        {
+            if (sessionId == _sessionId)
+            {
+                StatusText = "远程桌面会话已结束。";
+            }
+        });
+    }
+
+    /// <summary>切换是否转发本地操作。</summary>
+    private void ToggleControl()
+    {
+        ControlEnabled = !ControlEnabled;
+
+        // 暂停控制时释放仍按住的键，否则远端会残留"按住不放"的状态。
+        if (!ControlEnabled)
+        {
+            ReleaseHeldKeys();
+        }
+
+        StatusText = ControlEnabled ? "画面接收正常" : "已暂停控制（画面仍在接收）";
+    }
+
+    /// <summary>切换画质档位：重新开启会话即可让从站按新参数推流。</summary>
+    private async void ChangeQuality(object? parameter)
+    {
+        var index = parameter switch
+        {
+            int value => value,
+            string text when int.TryParse(text, out var parsed) => parsed,
+            _ => -1
+        };
+
+        if (index < 0 || index >= RdQualityPreset.Presets.Count || index == _qualityIndex)
+        {
+            return;
+        }
+
+        _qualityIndex = index;
+        OnPropertyChanged(nameof(QualityIndex));
+
+        var preset = RdQualityPreset.ByIndex(index);
+        StatusText = $"正在切换到「{preset.Name}」画质…";
+
+        // 会话重建：期间旧会话的关闭事件不应提示"会话已结束"。
+        _switchingSession = true;
+        try
+        {
+            var sessionId = await _server.OpenRemoteDesktopAsync(_slave, index).ConfigureAwait(false);
+            if (sessionId is null)
+            {
+                StatusText = "切换画质失败。";
+                return;
+            }
+
+            _sessionId = sessionId.Value;
+        }
+        finally
+        {
+            _switchingSession = false;
+        }
+    }
+
+    /// <summary>向从站发送一段文本。</summary>
+    private void SendText(object? parameter)
+    {
+        var text = parameter as string;
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        _ = SendTextAsync(text);
+    }
+
+    private async Task SendTextAsync(string text)
+    {
+        try
+        {
+            await _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.TextEvent(text)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"发送文本失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>转发一个鼠标/键盘事件到从站。</summary>
+    public void Forward(RdInputEvent input)
+    {
+        if (!ControlEnabled)
+        {
+            return;
+        }
+
+        _ = _server.SendRemoteDesktopInputAsync(_slave, input);
+    }
+
+    /// <summary>
+    /// 转发一次按键按下，并记录该键。
+    ///
+    /// 记录是为了处理"按下时鼠标在画面内、抬起时鼠标已移出"的场景：
+    /// 若抬起事件被丢弃，远端会一直认为该键处于按下状态（例如 Ctrl 卡住不放）。
+    /// </summary>
+    public void ForwardKeyDown(int virtualKey, bool extended)
+    {
+        if (!ControlEnabled)
+        {
+            return;
+        }
+
+        _heldKeys[virtualKey] = extended;
+        _ = _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.KeyEvent(virtualKey, true, extended));
+    }
+
+    /// <summary>
+    /// 转发一次按键抬起。
+    ///
+    /// 只要该键此前按下并已转发，抬起事件就必须补发——即使此刻鼠标已移出画面，
+    /// 否则远端会残留一个"按住不放"的键。
+    /// </summary>
+    /// <returns>是否实际转发了抬起事件。</returns>
+    public bool ForwardKeyUp(int virtualKey, bool extended)
+    {
+        if (!_heldKeys.Remove(virtualKey, out var wasExtended))
+        {
+            // 该键的按下事件没有转发过（可能按下时鼠标不在画面内），抬起也无需转发。
+            return false;
+        }
+
+        // 抬起必须沿用按下时的扩展标志，保证远端释放的是同一个键。
+        _ = _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.KeyEvent(virtualKey, false, wasExtended || extended));
+        return true;
+    }
+
+    /// <summary>释放所有仍被按住的键（会话关闭或控制暂停时调用，避免远端卡键）。</summary>
+    public void ReleaseHeldKeys()
+    {
+        if (_heldKeys.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var (virtualKey, extended) in _heldKeys)
+        {
+            _ = _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.KeyEvent(virtualKey, false, extended));
+        }
+
+        _heldKeys.Clear();
+    }
+
+    /// <summary>窗口关闭。</summary>
+    private void Close()
+    {
+        _ = ShutdownAsync();
+    }
+
+    /// <summary>
+    /// 处理拖入的文件/文件夹：逐个传送到从站。
+    /// 复用既有的单文件/文件夹传输通道，因此拖放传的是真实文件，不是屏幕上的模拟操作。
+    /// </summary>
+    public async Task HandleDropAsync(IEnumerable<string> paths)
+    {
+        if (_dropInProgress)
+        {
+            StatusText = "已有文件正在传送，请稍候。";
+            return;
+        }
+
+        var items = paths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (items.Count == 0)
+        {
+            return;
+        }
+
+        _dropInProgress = true;
+        var succeeded = 0;
+        var failed = 0;
+
+        try
+        {
+            foreach (var path in items)
+            {
+                var name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (string.IsNullOrEmpty(name))
+                {
+                    name = path;
+                }
+
+                try
+                {
+                    StatusText = $"正在传送 {name}…";
+                    var (ok, message) = await TransferAsync(path, name).ConfigureAwait(true);
+                    if (ok)
+                    {
+                        succeeded++;
+                        StatusText = $"已传送 {name}";
+                    }
+                    else
+                    {
+                        failed++;
+                        StatusText = $"传送 {name} 失败：{message}";
+                        _log.Warn($"拖放传送 {name} 到 {_slave.Name} 失败：{message}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    StatusText = $"传送 {name} 失败：{ex.Message}";
+                    _log.Warn($"拖放传送 {name} 到 {_slave.Name} 失败：{ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            _dropInProgress = false;
+        }
+
+        StatusText = failed == 0
+            ? $"已传送 {succeeded} 个项目到 {_slave.Name}"
+            : $"传送完成：成功 {succeeded} 个，失败 {failed} 个";
+    }
+
+    /// <summary>把一个文件或文件夹传到从站。</summary>
+    private async Task<(bool Ok, string Message)> TransferAsync(string path, string name)
+    {
+        if (Directory.Exists(path))
+        {
+            return await _slave.SendFolderAsync(path, name, null, null, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        if (!File.Exists(path))
+        {
+            return (false, "源文件不存在。");
+        }
+
+        var info = new FileInfo(path);
+        var sha = await ComputeSha256Async(path).ConfigureAwait(false);
+
+        var request = new SingleFileRequest(path, name, null, info.Length, sha);
+        return await _slave.SendSingleFileAsync(request, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static async Task<string> ComputeSha256Async(string path)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hash = await System.Security.Cryptography.SHA256.HashDataAsync(stream).ConfigureAwait(false);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+}

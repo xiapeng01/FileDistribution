@@ -47,7 +47,7 @@ public static class MessageTypes
     public const string RunProcess = "runProcess";
     public const string KillProcess = "killProcess";
 
-    /// <summary>分发前清空从站目标目录内容。</summary>
+    /// <summary>清空从站目标目录内容：从站接收完成并校验通过后执行。</summary>
     public const string ClearTarget = "clearTarget";
 
     /// <summary>单文件续传探测：询问从站已收到多少字节（主站 → 从站）。</summary>
@@ -67,6 +67,20 @@ public static class MessageTypes
     /// 从站解压到 TargetPath 根下（保持各条目名称），而不是追加成子文件夹。
     /// </summary>
     public const string BatchBegin = "batchBegin";
+
+    // 远程桌面（主站 ↔ 从站，独立的 UDP 通道）
+
+    /// <summary>远程桌面画面帧（从站 → 主站，走独立的 UDP 通道）。</summary>
+    public const string ScreenFrame = "screenFrame";
+
+    /// <summary>远程桌面输入事件（主站 → 从站，走现有 TCP 可靠连接）。</summary>
+    public const string InputEvent = "inputEvent";
+
+    /// <summary>远程桌面会话开启（主站 → 从站，走现有 TCP 可靠连接）。</summary>
+    public const string RemoteDesktopOpen = "rdOpen";
+
+    /// <summary>远程桌面会话关闭（主站 → 从站，走现有 TCP 可靠连接）。</summary>
+    public const string RemoteDesktopClose = "rdClose";
 }
 
 /// <summary>所有消息共用的信封结构，二进制负载由帧协议单独携带。</summary>
@@ -144,6 +158,27 @@ public sealed class Envelope
 
     /// <summary>要结束的进程名称关键字（主站下发 killProcess 时使用）。</summary>
     public string? ProcessPattern { get; set; }
+
+    /// <summary>
+    /// 连接密钥：从站握手时出示，必须与主站配置的密钥一致，否则主站拒绝连接。
+    /// 用于防止局域网内任意程序冒充主站接管从站（尤其是远程桌面）。
+    /// </summary>
+    public string? AccessKey { get; set; }
+
+    /// <summary>
+    /// 主站的远程桌面 UDP 端口（helloAck 下发）：0 表示未启用远程桌面。
+    /// 从站连上主站后从握手应答里取到该端口，随后建立独立的 UDP 推流连接。
+    /// </summary>
+    public int RemoteDesktopPort { get; set; }
+
+    /// <summary>
+    /// 远程桌面画面参数（主站 → 从站）：
+    /// Percent 存画质档位序号，Message 存可选的 JSON 参数（缩放比例等）。
+    /// </summary>
+    public int Quality { get; set; }
+
+    /// <summary>远程桌面会话标识（主站 ↔ 从站，用于把画面帧与输入事件关联到同一次会话）。</summary>
+    public int RdSessionId { get; set; }
 
     /// <summary>transferring / verifying / extracting</summary>
     public string? Stage { get; set; }

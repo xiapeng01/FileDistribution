@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,6 +12,7 @@ using FileDistribution.Core.Files;
 using FileDistribution.Core.Discovery;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Protocol;
+using FileDistribution.Core.Remote;
 using FileDistribution.Core.Transport;
 using FileDistribution.Services;
 
@@ -31,6 +33,33 @@ public sealed class SlaveAgent : IAsyncDisposable
     private string _targetDirectory = string.Empty;
     private string _clientName = Environment.MachineName;
     private int _disposed;
+
+    /// <summary>主站下发的远程桌面画面通道 UDP 端口（0 表示主站未启用远程桌面）。</summary>
+    private int _masterRdPort;
+
+    /// <summary>主站的地址（用于把画面帧推回主站）。</summary>
+    private string _masterHost = string.Empty;
+
+    /// <summary>远程桌面推流发送端。</summary>
+    private RdUdpSender? _rdSender;
+
+    /// <summary>远程桌面会话标识（主站分配）。</summary>
+    private ushort _rdSessionId;
+
+    /// <summary>远程桌面推流任务。</summary>
+    private Task? _rdTask;
+
+    /// <summary>远程桌面推流任务的取消源。</summary>
+    private CancellationTokenSource? _rdCts;
+
+    /// <summary>桌面画面采集器。</summary>
+    private readonly RdScreenCapture _rdCapture = new();
+
+    /// <summary>当前的远程桌面画质档位。</summary>
+    private RdQualityPreset _rdQuality = RdQualityPreset.Default;
+
+    /// <summary>访问密钥：连接主站时出示；为空表示不校验。</summary>
+    private string _accessKey = string.Empty;
 
     public SlaveAgent(LogService log)
     {
@@ -67,6 +96,13 @@ public sealed class SlaveAgent : IAsyncDisposable
         set => _targetDirectory = PathHelper.NormalizeDirectory(value);
     }
 
+    /// <summary>访问密钥：连接主站时出示；为空表示不校验。</summary>
+    public string AccessKey
+    {
+        get => _accessKey;
+        set => _accessKey = value ?? string.Empty;
+    }
+
     /// <summary>连接成功并完成握手。</summary>
     public event Action<SlaveAgent>? Connected;
 
@@ -84,6 +120,12 @@ public sealed class SlaveAgent : IAsyncDisposable
 
     /// <summary>升级文件已替换、新版本进程已拉起（参数为新主程序路径），宿主应尽快退出旧进程。</summary>
     public event Action<string>? UpgradeReady;
+
+    /// <summary>
+    /// 收到主站转发来的远程桌面输入事件（发生在注入本机桌面之前）。
+    /// 用于诊断与排查远程桌面的输入问题。
+    /// </summary>
+    public event Action<RdInputEvent>? RemoteDesktopInputReceived;
 
     private TaskCompletionSource<string?>? _scriptDecisionSource;
 
@@ -187,7 +229,8 @@ public sealed class SlaveAgent : IAsyncDisposable
                 ClientName = _clientName,
                 MachineName = Environment.MachineName,
                 AppVersion = BuildInfo.Version,
-                ClientType = ClientType
+                ClientType = ClientType,
+                AccessKey = _accessKey
             }, default, cancellationToken).ConfigureAwait(false);
 
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -207,6 +250,9 @@ public sealed class SlaveAgent : IAsyncDisposable
             }
 
             MasterName = string.IsNullOrWhiteSpace(message.MasterName) ? host : message.MasterName!;
+            // 记录主站的远程桌面画面通道端口：>0 时本机可以在被要求开启远程桌面后推流。
+            _masterRdPort = message.RemoteDesktopPort;
+            _masterHost = host;
             _tcpClient = client;
             _quicSession = session;
             _channel = channel;
@@ -287,6 +333,7 @@ public sealed class SlaveAgent : IAsyncDisposable
         {
             IsConnected = false;
             CancelActiveJob(keepPartial: true);
+            StopRemoteDesktop();
             try
             {
                 if (_channel is not null)
@@ -373,6 +420,19 @@ public sealed class SlaveAgent : IAsyncDisposable
                 await HandleClearTargetAsync(message, cancellationToken).ConfigureAwait(false);
                 return true;
 
+            case MessageTypes.RemoteDesktopOpen:
+                // 推流放到后台任务，避免阻塞接收循环（画面采集 + JPEG 编码较耗时）。
+                _ = Task.Run(() => StartRemoteDesktopAsync(message, cancellationToken));
+                return true;
+
+            case MessageTypes.RemoteDesktopClose:
+                StopRemoteDesktop();
+                return true;
+
+            case MessageTypes.InputEvent:
+                HandleRemoteDesktopInput(message.RdSessionId, frame.Payload);
+                return true;
+
             case MessageTypes.Kick:
                 WasKicked = true;
                 _log.Warn(message.Message ?? "主站已将本机从分发列表移除。");
@@ -381,6 +441,179 @@ public sealed class SlaveAgent : IAsyncDisposable
             default:
                 return true;
         }
+    }
+
+    /// <summary>
+    /// 开启远程桌面推流：按主站指定的画质档位周期性采集桌面并用 UDP 推给主站。
+    /// 画面流是尽力而为的——推流失败只影响画面，不应中断文件分发。
+    /// </summary>
+    private async Task StartRemoteDesktopAsync(Envelope message, CancellationToken cancellationToken)
+    {
+        StopRemoteDesktop();
+
+        if (_masterRdPort <= 0)
+        {
+            _log.Warn("主站未下发远程桌面画面通道端口，无法推流。");
+            return;
+        }
+
+        _rdSessionId = (ushort)Math.Clamp(message.RdSessionId, 1, ushort.MaxValue);
+        _rdQuality = RdQualityPreset.ByIndex(message.Quality);
+
+        // 主站地址：优先用握手时用的 host；解析失败时退回本机路由判断。
+        if (!TryResolveMasterAddress(out var masterAddress))
+        {
+            _log.Warn("无法确定主站地址，远程桌面推流未启动。");
+            return;
+        }
+
+        var sender = new RdUdpSender(new IPEndPoint(masterAddress, _masterRdPort));
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        _rdSender = sender;
+        _rdCts = cts;
+
+        var interval = TimeSpan.FromSeconds(1.0 / Math.Max(1, _rdQuality.Fps));
+
+        _rdTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var frame = _rdCapture.Capture(_rdQuality);
+                    if (frame is not null)
+                    {
+                        try
+                        {
+                            await sender.SendFrameAsync(_rdSessionId, frame.Jpeg, frame.Width, frame.Height,
+                                cts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            // 推流失败只记录一次，避免刷屏。
+                            _log.Warn($"远程桌面推流失败：{ex.Message}");
+                            break;
+                        }
+                    }
+
+                    await Task.Delay(interval, cts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常停止。
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"远程桌面推流异常：{ex.Message}");
+            }
+        }, CancellationToken.None);
+
+        _log.Info($"远程桌面推流已启动（会话 {_rdSessionId}，画质 {_rdQuality.Name}，{_rdQuality.Fps}fps → {masterAddress}:{_masterRdPort}）。");
+    }
+
+    /// <summary>停止远程桌面推流。</summary>
+    private void StopRemoteDesktop()
+    {
+        var cts = _rdCts;
+        var sender = _rdSender;
+
+        _rdCts = null;
+        _rdSender = null;
+
+        // 会话号一并作废：此后到达的输入事件属于已关闭的会话，必须丢弃，
+        // 否则主站关闭远程桌面后，从站桌面仍会被注入按键与鼠标操作。
+        _rdSessionId = 0;
+
+        try
+        {
+            cts?.Cancel();
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        try
+        {
+            sender?.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        cts?.Dispose();
+    }
+
+    /// <summary>
+    /// 处理主站转发来的输入事件：注入到本机桌面。
+    ///
+    /// 会话号必须与当前会话一致才注入：会话已关闭（会话号为 0）或会话号不匹配时，
+    /// 说明这是过期的事件，直接丢弃，避免关闭远程桌面后仍能操作从站。
+    /// </summary>
+    private void HandleRemoteDesktopInput(int rdSessionId, ReadOnlyMemory<byte> payload)
+    {
+        if (rdSessionId <= 0 || rdSessionId != _rdSessionId)
+        {
+            return;
+        }
+
+        var input = RdInputEvent.FromPayload(payload.Span);
+        if (input is null)
+        {
+            return;
+        }
+
+        // 通知订阅者（便于诊断与排查远程桌面的输入问题）。
+        RemoteDesktopInputReceived?.Invoke(input);
+
+        if (!RdInputInjector.Inject(input))
+        {
+            _log.Warn("输入事件注入失败（可能缺少权限或会话不匹配）。");
+        }
+    }
+
+    /// <summary>把主站主机名/地址解析为可用的 IPv4 地址。</summary>
+    private bool TryResolveMasterAddress(out IPAddress address)
+    {
+        address = IPAddress.Loopback;
+
+        var host = _masterHost;
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        if (IPAddress.TryParse(host, out var parsed))
+        {
+            address = parsed;
+            return true;
+        }
+
+        try
+        {
+            var entries = Dns.GetHostAddresses(host);
+            foreach (var entry in entries)
+            {
+                if (entry.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    address = entry;
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // 忽略，走失败分支。
+        }
+
+        return false;
     }
 
     private IncomingJob BeginJob(Envelope message)
@@ -655,6 +888,13 @@ public sealed class SlaveAgent : IAsyncDisposable
                 return;
             }
 
+            // 主站勾选了"分发时清空目标目录"：清空推迟到此刻（接收完成且校验通过后、解压替换之前）执行，
+            // 这样传输或校验失败时，从站目录里的旧文件仍然完好。
+            if (job.ClearTargetOnInstall)
+            {
+                await ClearTargetForInstallAsync(activeId, cancellationToken).ConfigureAwait(false);
+            }
+
             ReportStage(SlaveStage.Extracting, 0, "正在解压并替换目录…");
             await SendStatusAsync(activeId, "extracting", 0, "正在解压并替换目录…").ConfigureAwait(false);
 
@@ -668,6 +908,11 @@ public sealed class SlaveAgent : IAsyncDisposable
                     _ = SendStatusAsync(activeId, "extracting", percent, $"正在解压并替换 {percent:0}%");
                 }
             }, cancellationToken).ConfigureAwait(false);
+
+            if (result.Success && job.ClearTargetOnInstall)
+            {
+                result = result with { Message = $"{result.Message}（已先清空目标目录）" };
+            }
 
             if (result.Success)
             {
@@ -1843,7 +2088,11 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
     }
 
-    /// <summary>处理主站的清空目标目录指令（分发选项开启时，在前置脚本结束后、发送压缩包前执行）。</summary>
+    /// <summary>
+    /// 处理主站的清空目标目录指令：分发流程中这里只做安全校验并"登记"清空任务，
+    /// 真正的清空推迟到接收完成、校验通过之后、解压替换之前执行（避免传输失败时旧文件已被删除）。
+    /// 没有对应接收任务时按独立指令立即清空。
+    /// </summary>
     private async Task HandleClearTargetAsync(Envelope message, CancellationToken cancellationToken)
     {
         var target = _targetDirectory;
@@ -1855,13 +2104,48 @@ public sealed class SlaveAgent : IAsyncDisposable
             // 校验失败主站必然放弃分发：立即释放已建立的分发任务（临时 zip 与文件句柄）。
             CancelActiveJob();
             ReportStage(SlaveStage.Failed, 0, "清空目标目录被拒绝，分发已放弃");
-            await SendScriptResultAsync("clearTarget", false, problem).ConfigureAwait(false);
+            await SendScriptResultAsync("clearTarget", false, problem, message.JobId).ConfigureAwait(false);
             return;
         }
 
+        // 分发流程：登记清空任务，实际清空在接收完成、校验通过后执行。
+        var job = _activeJob;
+        if (job is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(message.JobId) &&
+                !string.Equals(job.JobId, message.JobId, StringComparison.OrdinalIgnoreCase))
+            {
+                // 与当前接收任务不是同一次分发：拒绝清空，避免误删正在接收的任务目录。
+                _log.Warn("清空目标目录已跳过：与当前接收任务不匹配。");
+                ReportStage(SlaveStage.Failed, 0, "清空目标目录与当前任务不匹配，分发已放弃");
+                await SendScriptResultAsync("clearTarget", false, "清空目标目录与当前接收任务不匹配。", message.JobId)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            job.ClearTargetOnInstall = true;
+            _log.Info("已登记清空目标目录任务（接收完成并校验通过后执行）。");
+            await SendScriptResultAsync("clearTarget", true,
+                "已登记清空目标目录任务，将在接收完成并校验通过后执行。", message.JobId).ConfigureAwait(false);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(message.JobId))
+        {
+            // 带了任务标识却找不到对应任务：说明任务已结束或不属于本次分发，
+            // 此时清空会误删刚安装好的内容，拒绝执行。
+            _log.Warn("清空目标目录已跳过：未找到对应的接收任务。");
+            ReportStage(SlaveStage.Failed, 0, "清空目标目录未找到对应任务，分发已放弃");
+            await SendScriptResultAsync("clearTarget", false, "未找到对应的接收任务，已拒绝清空目标目录。", message.JobId)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        // 没有对应的接收任务（例如单独下发的清空指令）：立即清空。
         if (!Directory.Exists(target))
         {
-            await SendScriptResultAsync("clearTarget", true, "目标目录不存在，无需清空。").ConfigureAwait(false);
+            await SendScriptResultAsync("clearTarget", true, "目标目录不存在，无需清空。", message.JobId)
+                .ConfigureAwait(false);
             return;
         }
 
@@ -1872,7 +2156,7 @@ public sealed class SlaveAgent : IAsyncDisposable
         {
             await Task.Run(() => ClearDirectoryContents(target), cancellationToken).ConfigureAwait(false);
             _log.Success($"已清空目标目录：{target}");
-            await SendScriptResultAsync("clearTarget", true, "已清空目标目录").ConfigureAwait(false);
+            await SendScriptResultAsync("clearTarget", true, "已清空目标目录", message.JobId).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1887,8 +2171,53 @@ public sealed class SlaveAgent : IAsyncDisposable
             // 清空失败主站必然放弃分发：立即释放已建立的分发任务（临时 zip 与文件句柄）。
             CancelActiveJob();
             ReportStage(SlaveStage.Failed, 0, "清空目标目录失败，分发已放弃");
-            await SendScriptResultAsync("clearTarget", false, $"清空目标目录失败：{ex.Message}{hint}").ConfigureAwait(false);
+            await SendScriptResultAsync("clearTarget", false, $"清空目标目录失败：{ex.Message}{hint}", message.JobId)
+                .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// 接收完成、校验通过后执行清空目标目录（主站勾选"分发前清空目标目录"时）。
+    /// 清空失败抛出异常，由调用方按"分发失败"上报；此时目标目录可能已被部分清空。
+    /// </summary>
+    private async Task ClearTargetForInstallAsync(string activeId, CancellationToken cancellationToken)
+    {
+        var target = _targetDirectory;
+
+        var problem = ValidateClearTarget(target);
+        if (problem is not null)
+        {
+            throw new InvalidOperationException($"清空目标目录被拒绝：{problem}");
+        }
+
+        if (!Directory.Exists(target))
+        {
+            _log.Info("目标目录不存在，无需清空。");
+            return;
+        }
+
+        ReportStage(SlaveStage.Extracting, 0, "正在清空目标目录…");
+        await SendStatusAsync(activeId, "extracting", 0, "正在清空目标目录…").ConfigureAwait(false);
+        _log.Info($"正在清空目标目录：{target}");
+
+        try
+        {
+            await Task.Run(() => ClearDirectoryContents(target), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var hint = ex is IOException or UnauthorizedAccessException
+                ? "（文件可能正被运行中的程序占用，或具有只读属性；可在主站分发配置中填写「分发前结束进程」关键字，或手动关闭相关程序/去掉只读属性后重试）"
+                : string.Empty;
+            _log.Error($"清空目标目录失败：{ex.Message}");
+            throw new IOException($"清空目标目录失败：{ex.Message}{hint}", ex);
+        }
+
+        _log.Success($"已清空目标目录：{target}");
     }
 
     /// <summary>
@@ -2199,5 +2528,11 @@ public sealed class SlaveAgent : IAsyncDisposable
 
         /// <summary>整批打包传输时解压到的目标目录（根）。</summary>
         public string? BatchDestination { get; init; }
+
+        /// <summary>
+        /// true 表示主站要求"接收完成后清空目标目录"：清空动作在接收完成、校验通过后执行，
+        /// 而不是收到指令时立即清空（传输失败时旧文件仍然完好）。
+        /// </summary>
+        public bool ClearTargetOnInstall { get; set; }
     }
 }

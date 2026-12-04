@@ -80,6 +80,7 @@ public sealed class MasterViewModel : ObservableObject
         BrowseSingleFileTargetCommand = new RelayCommand(BrowseSingleFileTarget);
         ForceUpgradeAllCommand = new AsyncRelayCommand(ForceUpgradeAllAsync);
         FileTransferCommand = new RelayCommand(OpenFileTransfer);
+        RemoteDesktopCommand = new RelayCommand(OpenRemoteDesktop);
         AddSourceDirectoryCommand = new RelayCommand(AddSourceDirectory);
         AddCurrentSourceDirectoryCommand = new RelayCommand(AddCurrentSourceDirectory);
         EditSourceDirectoryCommand = new RelayCommand(EditSourceDirectory);
@@ -122,6 +123,9 @@ public sealed class MasterViewModel : ObservableObject
 
     /// <summary>打开指定从站的双向文件传输窗口。</summary>
     public RelayCommand FileTransferCommand { get; }
+
+    /// <summary>打开指定从站的远程桌面窗口。</summary>
+    public RelayCommand RemoteDesktopCommand { get; }
 
     /// <summary>分发目录列表：新增 / 修改 / 删除。</summary>
     public RelayCommand AddSourceDirectoryCommand { get; }
@@ -292,11 +296,13 @@ public sealed class MasterViewModel : ObservableObject
         try
         {
             var server = new MasterServer(_log) { Name = _settings.ClientName };
+            server.AccessKey = _settings.AccessKey;
             server.SessionAdded += OnSessionAdded;
             server.SessionRemoved += OnSessionRemoved;
             server.SessionNotified += OnSessionNotified;
             _pushedDefaultTargets.Clear();
-            await server.StartAsync(_settings.TcpPort, _settings.DiscoveryPort).ConfigureAwait(true);
+            await server.StartAsync(_settings.TcpPort, _settings.DiscoveryPort, _settings.RemoteDesktopPort)
+                .ConfigureAwait(true);
             _server = server;
             IsRunning = true;
             StatusMessage = $"主站已启动，等待从站连接（TCP {_settings.TcpPort}）";
@@ -306,6 +312,15 @@ public sealed class MasterViewModel : ObservableObject
             if (!string.IsNullOrEmpty(server.DiscoveryError))
             {
                 _log.Warn($"UDP 发现服务启动失败：{server.DiscoveryError}");
+            }
+
+            if (!string.IsNullOrEmpty(server.RemoteDesktopError))
+            {
+                _log.Warn($"远程桌面画面通道未启用：{server.RemoteDesktopError}");
+            }
+            else if (server.RemoteDesktopEnabled)
+            {
+                _log.Success($"远程桌面画面通道已就绪（UDP {server.RemoteDesktopPort}）。");
             }
         }
         catch (Exception ex)
@@ -461,7 +476,7 @@ public sealed class MasterViewModel : ObservableObject
         }
     }
 
-    /// <summary>主站主页：分发前清空从站目标目录（保存到配置）。</summary>
+    /// <summary>主站主页：分发时清空从站目标目录（接收完成并校验通过后执行，保存到配置）。</summary>
     public bool ClearTargetBeforeDeploy
     {
         get => _settings.ClearTargetBeforeDeploy;
@@ -476,8 +491,8 @@ public sealed class MasterViewModel : ObservableObject
             OnPropertyChanged();
             _settingsService.Save(_settings);
             _log.Info(value
-                ? "已开启“分发前清空目标目录”：每次分发会在前置脚本结束后清空从站接收目录内容。"
-                : "已关闭“分发前清空目标目录”。");
+                ? "已开启“分发时清空目标目录”：每次分发会在从站接收完成并校验通过后、清空从站接收目录内容。"
+                : "已关闭“分发时清空目标目录”。");
         }
     }
 
@@ -1979,6 +1994,33 @@ public sealed class MasterViewModel : ObservableObject
         catch (Exception ex)
         {
             _dialogs.ShowError("打开文件传输失败", ex.Message);
+        }
+    }
+
+    private void OpenRemoteDesktop(object? parameter)
+    {
+        if (parameter is not SlaveConnection session)
+        {
+            return;
+        }
+
+        var server = _server;
+        if (server is null || !server.RemoteDesktopEnabled)
+        {
+            _dialogs.ShowInfo("无法开启远程桌面",
+                server is null
+                    ? "主站尚未启动，请先启动主站。"
+                    : "远程桌面画面通道未启用。请在设置中把「远程桌面端口」设为自动协商或指定一个空闲端口。");
+            return;
+        }
+
+        try
+        {
+            _dialogs.ShowRemoteDesktop(server, session, _log);
+        }
+        catch (Exception ex)
+        {
+            _dialogs.ShowError("打开远程桌面失败", ex.Message);
         }
     }
 

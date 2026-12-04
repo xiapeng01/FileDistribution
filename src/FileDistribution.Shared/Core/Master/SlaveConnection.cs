@@ -365,7 +365,8 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                 Detail = "前置脚本已执行，正在发送压缩包…";
             }
 
-            // 清空目标目录（可选）：在前置/结束进程脚本成功后、发送压缩包前由从站执行。
+            // 清空目标目录（可选）：这里只是把"清空"登记到本次分发任务上，
+            // 从站会在接收完成且校验通过之后、解压替换之前真正清空，避免传输失败时旧文件已被删除。
             if (clearTargetBeforeDeploy)
             {
                 var clearOk = await RunClearTargetAsync(package.JobId, token).ConfigureAwait(false);
@@ -378,7 +379,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                     return;
                 }
 
-                Detail = "目标目录已清空，正在发送压缩包…";
+                Detail = "已登记清空目标目录（从站接收完成并校验通过后执行），正在发送压缩包…";
             }
 
             await SendChunksAsync(package.JobId, package.ZipPath, package.TotalBytes, "已发送", token)
@@ -1465,13 +1466,16 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         }
     }
 
-    /// <summary>下发清空目标目录指令并等待从站执行结果；失败返回 false。</summary>
+    /// <summary>
+    /// 下发清空目标目录指令并等待从站登记结果；失败返回 false。
+    /// 从站收到后只做安全校验并登记清空任务，实际清空在接收完成、校验通过之后执行。
+    /// </summary>
     private async Task<bool> RunClearTargetAsync(string jobId, CancellationToken token)
     {
         // 先注册等待器再下发，避免从站回包过快时结果被丢弃。
         var source = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
         _scriptResultSources["clearTarget"] = source;
-        Detail = "正在清空从站目标目录…";
+        Detail = "正在通知从站清空目标目录（接收完成后执行）…";
 
         try
         {
@@ -1613,7 +1617,10 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
 
         if (message.Success)
         {
-            Detail = $"{stageName}执行成功";
+            // 清空目标目录：从站现在只回"已登记"，直接用从站的原文更准确。
+            Detail = stage == "clearTarget" && !string.IsNullOrWhiteSpace(output)
+                ? output
+                : $"{stageName}执行成功";
         }
 
         // 分发阶段结果回报给宿主（主站界面据此写日志）；CMD 批量脚本走 CommandFinished 通道。
