@@ -916,6 +916,13 @@ public sealed class SlaveAgent : IAsyncDisposable
 
             if (result.Success)
             {
+                if (!string.IsNullOrEmpty(result.Warning))
+                {
+                    // 备份目录删不掉（如残留文件被占用）：提示用户备份位置，避免旧数据丢失后无从找回。
+                    _log.Warn(result.Warning);
+                    result = result with { Message = $"{result.Message}；{result.Warning}" };
+                }
+
                 ReportStage(SlaveStage.Completed, 100, result.Message);
                 _log.Success($"分发完成：{result.Message}");
             }

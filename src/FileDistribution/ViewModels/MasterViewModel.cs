@@ -25,7 +25,6 @@ public sealed class MasterViewModel : ObservableObject
     private readonly ConcurrentDictionary<string, bool> _lastJobIsSingleFile = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _scriptsSaveCts;
     private MasterServer? _server;
-    private DeployPackage? _lastPackage;
     private string? _lastSingleFilePath;
     private ScriptTargetOption? _selectedFileTarget;
     private SourceDirectoryItem? _selectedSourceDirectory;
@@ -952,23 +951,14 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        IsPackaging = true;
         try
         {
-            StatusMessage = "正在打包源目录…";
-            _log.Info($"开始打包目录：{_settings.SourceDirectory}");
-
-            var packageDirectory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "FileDistribution", "packages");
-
-            var progress = new Progress<string>(text => StatusMessage = text);
-            var package = await PackageBuilder.BuildAsync(_settings.SourceDirectory, packageDirectory, progress)
-                .ConfigureAwait(true);
-
-            _lastPackage = package;
-            PackageInfo = $"{package.FileName} · {package.SizeText} · SHA256 {package.Sha256[..12]}…";
-            _log.Success($"打包完成：{package.FileName}（{package.SizeText}）");
+            // 每次分发都重新打包：不复用任何历史包，保证从站拿到的是源目录当前内容的精确镜像。
+            var package = await BuildPackageAsync().ConfigureAwait(true);
+            if (package is null)
+            {
+                return;
+            }
 
             await EnsureDefaultTargetsAsync(targets).ConfigureAwait(true);
 
@@ -1002,7 +992,7 @@ public sealed class MasterViewModel : ObservableObject
         }
     }
 
-    /// <summary>只分发到指定的单个从站：已有分发包时直接复用，否则先打包源目录。</summary>
+    /// <summary>只分发到指定的单个从站：每次都重新打包源目录，不复用历史包。</summary>
     private async Task DeployOneAsync(object? parameter)
     {
         if (parameter is not SlaveConnection session)
@@ -1016,7 +1006,8 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        var package = await EnsurePackageAsync().ConfigureAwait(true);
+        // 单从站分发同样每次重新打包：保证目标目录是源目录当前内容的精确镜像。
+        var package = await BuildPackageAsync().ConfigureAwait(true);
         if (package is null)
         {
             return;
@@ -1032,14 +1023,13 @@ public sealed class MasterViewModel : ObservableObject
             : $"向从站 {session.Name} 单独分发失败";
     }
 
-    /// <summary>获取可用的分发包：已有包且文件存在时复用，否则重新打包源目录；失败返回 null。</summary>
-    private async Task<DeployPackage?> EnsurePackageAsync()
+    /// <summary>
+    /// 打包源目录生成新的分发包。每次调用都重新打包，绝不复用历史包——
+    /// 无论源目录内容是否变化、有无临时文件，分发出去的始终是源目录当前内容的快照。
+    /// 失败返回 null。
+    /// </summary>
+    private async Task<DeployPackage?> BuildPackageAsync()
     {
-        if (_lastPackage is not null && File.Exists(_lastPackage.ZipPath))
-        {
-            return _lastPackage;
-        }
-
         if (!IsRunning || _server is null)
         {
             _dialogs.ShowError("主站未运行", "请先到设置中确认主站已启动。");
@@ -1066,7 +1056,6 @@ public sealed class MasterViewModel : ObservableObject
             var package = await PackageBuilder.BuildAsync(_settings.SourceDirectory, packageDirectory, progress)
                 .ConfigureAwait(true);
 
-            _lastPackage = package;
             PackageInfo = $"{package.FileName} · {package.SizeText} · SHA256 {package.Sha256[..12]}…";
             _log.Success($"打包完成：{package.FileName}（{package.SizeText}）");
             return package;
@@ -1939,15 +1928,17 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        if (_lastPackage is null || !File.Exists(_lastPackage.ZipPath))
+        // 整包重试同样重新打包：重试分发的必须是源目录当前内容，
+        // 否则源目录改动后重试仍会写入旧快照，目标目录无法成为精确镜像。
+        var package = await BuildPackageAsync().ConfigureAwait(true);
+        if (package is null)
         {
-            _dialogs.ShowError("没有可重试的分发包", "请先执行一次分发，生成压缩包后才能重试。");
             return;
         }
 
         _log.Info($"正在重试从站 {session.Name}…");
         StatusMessage = $"正在重试从站 {session.Name}…";
-        await DeployToSlaveAsync(session, _lastPackage).ConfigureAwait(true);
+        await DeployToSlaveAsync(session, package).ConfigureAwait(true);
 
         StatusMessage = session.Stage == SlaveStage.Completed
             ? $"从站 {session.Name} 重试成功"

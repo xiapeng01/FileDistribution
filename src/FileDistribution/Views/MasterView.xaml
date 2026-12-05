@@ -133,7 +133,10 @@
                         <TextBlock Text="{Binding SourceDirectoryCountText}" Style="{StaticResource Caption}" />
                     </DockPanel>
 
-                    <CheckBox Content="分发时清空目标目录（从站接收完成并校验通过后、清空从站接收目录内容；驱动器根目录受保护）"
+                    <TextBlock Text="每次分发都会重新打包源目录，并把从站接收目录完整替换为源目录内容（目标目录里的多余旧文件会被清除）。"
+                               Style="{StaticResource Caption}" Margin="0,10,0,0" TextWrapping="Wrap" />
+
+                    <CheckBox Content="分发时先清空目标目录（从站接收完成并校验通过后、清空从站接收目录内容；驱动器根目录受保护）"
                               Style="{StaticResource ThemeCheckBox}"
                               IsChecked="{Binding ClearTargetBeforeDeploy, Mode=TwoWay}"
                               Margin="0,12,0,0" />
@@ -506,6 +509,7 @@
                                                         CommandParameter="{Binding}" />
                                                 <Button Content="分发" Style="{StaticResource PrimaryButton}"
                                                         Padding="12,6" FontSize="12" Margin="0,0,6,0"
+                                                        ToolTip="重新打包源目录并完整替换该从站的接收目录"
                                                         IsEnabled="{Binding CanAcceptJob}"
                                                         Command="{Binding DataContext.DeployOneCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}" />
