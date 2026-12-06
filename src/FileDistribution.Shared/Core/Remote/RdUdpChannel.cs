@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 
@@ -14,6 +15,12 @@ public sealed class RdUdpReceiver : IAsyncDisposable
     private readonly Dictionary<ushort, Reassembly> _pending = new();
     private readonly SemaphoreSlim _pendingLock = new(1, 1);
     private Task? _loop;
+
+    /// <summary>统计窗口内的完整帧数、丢帧数与字节数（由接收循环更新）。</summary>
+    private long _receivedFrames;
+    private long _droppedFrames;
+    private long _receivedBytes;
+    private long _statsStart = Stopwatch.GetTimestamp();
 
     /// <summary>收到一帧完整画面时触发（参数：会话标识、画面宽、画面高、画面字节）。</summary>
     public event Action<ushort, int, int, byte[]>? FrameReceived;
@@ -40,6 +47,22 @@ public sealed class RdUdpReceiver : IAsyncDisposable
     /// <summary>实际监听的端口（自动分配端口时用于回填给从站）。</summary>
     public int Port => ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
 
+    /// <summary>
+    /// 取走并清空自上次调用以来的接收统计。主站据此判断画面通道是否出现丢帧。
+    /// </summary>
+    public RdFrameStats GetAndResetStats()
+    {
+        var now = Stopwatch.GetTimestamp();
+        var elapsedMs = (now - _statsStart) * 1000.0 / Stopwatch.Frequency;
+        var stats = new RdFrameStats(
+            Interlocked.Exchange(ref _receivedFrames, 0),
+            Interlocked.Exchange(ref _droppedFrames, 0),
+            Interlocked.Exchange(ref _receivedBytes, 0),
+            elapsedMs);
+        _statsStart = now;
+        return stats;
+    }
+
     /// <summary>启动接收循环。</summary>
     public void Start()
     {
@@ -64,6 +87,8 @@ public sealed class RdUdpReceiver : IAsyncDisposable
                 var completed = await AcceptFragmentAsync(header, payload, cancellationToken).ConfigureAwait(false);
                 if (completed is not null)
                 {
+                    Interlocked.Increment(ref _receivedFrames);
+                    Interlocked.Add(ref _receivedBytes, completed.Length);
                     FrameReceived?.Invoke(header.SessionId, header.Width, header.Height, completed);
                 }
             }
@@ -98,19 +123,38 @@ public sealed class RdUdpReceiver : IAsyncDisposable
                 _pending[header.SessionId] = state;
             }
 
-            // 帧号回退说明是更早的画面，直接丢弃（保持最新帧）。
-            if (header.FrameNo < state.LastFrameNo)
+            if (state.HasFrame)
             {
-                return null;
-            }
+                // 无符号差值同时处理 ushort 回绕：65535 → 0 是正常前进，不是旧帧。
+                var forward = unchecked((ushort)(header.FrameNo - state.LastFrameNo));
+                if (forward == 0)
+                {
+                    // 同一帧的其它分片。
+                }
+                else if (forward > ushort.MaxValue / 2)
+                {
+                    // 帧号回退：更早的画面，直接丢弃（保持最新帧）。
+                    return null;
+                }
+                else
+                {
+                    // 帧号跳变说明中间有画面在传输中丢失，累计供自动档位判断网络状况。
+                    if (forward > 1)
+                    {
+                        Interlocked.Add(ref _droppedFrames, forward - 1);
+                    }
 
-            // 收到更新的帧号：丢弃上一帧未完成的分片（它已经过期）。
-            if (header.FrameNo != state.LastFrameNo)
+                    state.LastFrameNo = header.FrameNo;
+                    state.Parts.Clear();
+                    state.TotalFragments = header.TotalFragments;
+                    state.Received = 0;
+                }
+            }
+            else
             {
+                state.HasFrame = true;
                 state.LastFrameNo = header.FrameNo;
-                state.Parts.Clear();
                 state.TotalFragments = header.TotalFragments;
-                state.Received = 0;
             }
 
             if (header.TotalFragments != state.TotalFragments)
@@ -186,6 +230,9 @@ public sealed class RdUdpReceiver : IAsyncDisposable
     {
         public Dictionary<ushort, byte[]> Parts { get; } = new();
 
+        /// <summary>是否收到过本会话的帧（用于区分首帧与帧号回绕）。</summary>
+        public bool HasFrame { get; set; }
+
         public ushort LastFrameNo { get; set; }
 
         public ushort TotalFragments { get; set; }
@@ -193,6 +240,9 @@ public sealed class RdUdpReceiver : IAsyncDisposable
         public int Received { get; set; }
     }
 }
+
+/// <summary>画面通道的窗口统计：完整帧数、丢失帧数、接收字节数与窗口时长。</summary>
+public readonly record struct RdFrameStats(long Frames, long Dropped, long Bytes, double ElapsedMs);
 
 /// <summary>
 /// 远程桌面画面通道的发送端（从站侧）：把采集到的画面编码成帧并通过 UDP 推给主站。

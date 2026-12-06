@@ -22,6 +22,7 @@ public sealed class MasterServer : IAsyncDisposable
     private MasterBeaconResponder? _beacon;
     private Task? _acceptTask;
     private Task? _heartbeatTask;
+    private Task? _rdStatsTask;
 
     /// <summary>远程桌面画面通道的接收端（独立的 UDP 端口）。</summary>
     private RdUdpReceiver? _rdReceiver;
@@ -34,6 +35,14 @@ public sealed class MasterServer : IAsyncDisposable
 
     /// <summary>远程桌面会话标识分配器。</summary>
     private ushort _nextRdSessionId = 1;
+
+    /// <summary>
+    /// 远程桌面会话的剪贴板同步服务：会话标识 → 同步服务。
+    ///
+    /// 每个会话一份服务：这样"某台从站推来的剪贴板内容"只会落到发起该会话的服务里，
+    /// 不会污染其它会话的防回环状态。
+    /// </summary>
+    private readonly Dictionary<ushort, RdClipboardSyncService> _rdClipboardServices = new();
 
     /// <summary>访问密钥：为空表示不校验（从站连接时必须出示匹配的密钥）。</summary>
     private string _accessKey = string.Empty;
@@ -87,6 +96,12 @@ public sealed class MasterServer : IAsyncDisposable
 
     /// <summary>远程桌面会话状态变化（参数：会话标识、从站、是否开启）。</summary>
     public event Action<ushort, SlaveConnection, bool>? RemoteDesktopSessionChanged;
+
+    /// <summary>
+    /// 收到从站推来的剪贴板内容（参数：会话标识、从站）。
+    /// 用于诊断与排查剪贴板同步链路是否正常。
+    /// </summary>
+    public event Action<ushort, SlaveConnection>? RemoteDesktopClipboardReceived;
 
     public int SessionCount
     {
@@ -181,6 +196,7 @@ public sealed class MasterServer : IAsyncDisposable
 
         _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
         _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(_cts.Token));
+        _rdStatsTask = Task.Run(() => RdStatsLoopAsync(_cts.Token));
     }
 
     /// <summary>启动远程桌面画面通道监听。</summary>
@@ -290,6 +306,7 @@ public sealed class MasterServer : IAsyncDisposable
     public async Task CloseRemoteDesktopAsync(SlaveConnection session, CancellationToken cancellationToken = default)
     {
         ushort sessionId;
+        RdClipboardSyncService? clipboardService = null;
         lock (_sync)
         {
             if (!_rdBySlave.TryGetValue(session.Id, out sessionId))
@@ -299,10 +316,35 @@ public sealed class MasterServer : IAsyncDisposable
 
             _rdBySlave.Remove(session.Id);
             _rdSessions.Remove(sessionId);
+
+            // 会话结束，剪贴板同步一并停止，避免服务继续轮询本机剪贴板。
+            if (_rdClipboardServices.Remove(sessionId, out clipboardService))
+            {
+                clipboardService.Dispose();
+            }
         }
 
         try
         {
+            // 先关掉剪贴板同步，再关闭会话：顺序反了的话，从站可能在收到关闭通知前
+            // 又推了一条剪贴板内容上来，而主站这边已经把对应服务销毁了。
+            if (clipboardService is not null)
+            {
+                try
+                {
+                    await session.SendAsync(new Envelope
+                    {
+                        Type = MessageTypes.ClipboardSyncMode,
+                        RdSessionId = sessionId,
+                        RdClipboardSync = false
+                    }, default, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 连接可能已断开，忽略。
+                }
+            }
+
             await session.SendAsync(new Envelope
             {
                 Type = MessageTypes.RemoteDesktopClose,
@@ -345,6 +387,134 @@ public sealed class MasterServer : IAsyncDisposable
         {
             return _rdBySlave.TryGetValue(session.Id, out var id) ? id : (ushort)0;
         }
+    }
+
+    /// <summary>
+    /// 开启或关闭与指定从站之间的剪贴板同步。
+    ///
+    /// 开启后：主站本机剪贴板的变化会推给该从站，该从站剪贴板的变化也会落到主站本机剪贴板。
+    /// 双向同步走现有的 TCP 可靠连接——剪贴板内容丢失比延迟更让人困惑。
+    /// </summary>
+    /// <param name="session">目标从站。</param>
+    /// <param name="enabled">是否开启。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    public async Task SetClipboardSyncEnabledAsync(SlaveConnection session, bool enabled,
+        CancellationToken cancellationToken = default)
+    {
+        var sessionId = GetRdSessionId(session);
+        if (sessionId == 0)
+        {
+            return;
+        }
+
+        RdClipboardSyncService? service = null;
+        lock (_sync)
+        {
+            if (enabled)
+            {
+                if (!_rdClipboardServices.TryGetValue(sessionId, out service))
+                {
+                    service = new RdClipboardSyncService(
+                        async (payload, ct) => await SendClipboardToSlaveAsync(sessionId, payload, ct).ConfigureAwait(false),
+                        msg => _log.Info(msg));
+                    _rdClipboardServices[sessionId] = service;
+                }
+
+                service.Start();
+            }
+            else if (_rdClipboardServices.Remove(sessionId, out var removed))
+            {
+                removed.Dispose();
+            }
+        }
+
+        try
+        {
+            // 通知从站同步开关：关闭时从站要停止回传，否则主站关闭开关后从站仍在往回灌内容。
+            await session.SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipboardSyncMode,
+                RdSessionId = sessionId,
+                RdClipboardSync = enabled
+            }, default, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"向 {session.Name} 下发剪贴板同步开关失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>某台从站的剪贴板同步是否处于开启状态。</summary>
+    public bool IsClipboardSyncEnabled(SlaveConnection session)
+    {
+        var sessionId = GetRdSessionId(session);
+        if (sessionId == 0)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            return _rdClipboardServices.ContainsKey(sessionId);
+        }
+    }
+
+    /// <summary>把主站本机的剪贴板内容推给指定会话的从站。</summary>
+    private async Task SendClipboardToSlaveAsync(ushort sessionId, byte[] payload, CancellationToken cancellationToken)
+    {
+        SlaveConnection? session;
+        lock (_sync)
+        {
+            if (!_rdSessions.TryGetValue(sessionId, out session))
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            await session.SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipboardSync,
+                RdSessionId = sessionId
+            }, payload, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"向 {session.Name} 发送剪贴板内容失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>处理从站上报的剪贴板内容：写入主站本机剪贴板。</summary>
+    private async Task HandleClipboardFromSlaveAsync(ushort sessionId, SlaveConnection session,
+        ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        RdClipboardSyncService? service;
+        lock (_sync)
+        {
+            if (!_rdClipboardServices.TryGetValue(sessionId, out service))
+            {
+                // 该会话没有开启剪贴板同步，直接丢弃。
+                return;
+            }
+        }
+
+        try
+        {
+            if (service.ApplyRemote(payload))
+            {
+                _log.Info($"已接收 {session.Name} 的剪贴板内容并写入本机剪贴板。");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"处理 {session.Name} 的剪贴板内容失败：{ex.Message}");
+        }
+
+        // 通知订阅者（便于诊断剪贴板同步链路是否正常）。
+        RemoteDesktopClipboardReceived?.Invoke(sessionId, session);
+
+        await Task.CompletedTask.ConfigureAwait(false);
     }
 
     /// <summary>收到画面帧：按会话标识找到对应从站并转发给界面。</summary>
@@ -578,6 +748,10 @@ public sealed class MasterServer : IAsyncDisposable
                         break;
                     case MessageTypes.Pong:
                         break;
+                    case MessageTypes.ClipboardSync:
+                        await HandleClipboardFromSlaveAsync((ushort)frame.Value.Message.RdSessionId, connection,
+                            frame.Value.Payload, cancellationToken).ConfigureAwait(false);
+                        break;
                 }
             }
 
@@ -623,6 +797,62 @@ public sealed class MasterServer : IAsyncDisposable
                 SessionRemoved?.Invoke(connection);
                 await connection.DisposeAsync().ConfigureAwait(false);
                 _log.Info($"从站已断开：{connection.Name}（{connection.RemoteAddress}）");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 定期把画面通道的实测丢帧率与吞吐回传给正在推流的从站，
+    /// 供自动画质档判断网络是否还有余量。
+    /// </summary>
+    private async Task RdStatsLoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            var receiver = _rdReceiver;
+            if (receiver is null)
+            {
+                continue;
+            }
+
+            var stats = receiver.GetAndResetStats();
+            var total = stats.Frames + stats.Dropped;
+            var lossRate = total > 0 ? (double)stats.Dropped / total : 0;
+            var throughputMbps = stats.ElapsedMs > 0
+                ? stats.Bytes * 8.0 / stats.ElapsedMs / 1000.0
+                : 0;
+
+            List<SlaveConnection> sessions;
+            lock (_sync)
+            {
+                sessions = _rdSessions.Values.ToList();
+            }
+
+            foreach (var session in sessions)
+            {
+                try
+                {
+                    await session.SendAsync(new Envelope
+                    {
+                        Type = MessageTypes.RemoteDesktopStats,
+                        RdSessionId = GetRdSessionId(session),
+                        RdLossRate = lossRate,
+                        RdThroughputMbps = throughputMbps
+                    }, default, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 统计回传失败不影响会话。
+                }
             }
         }
     }
@@ -749,10 +979,25 @@ public sealed class MasterServer : IAsyncDisposable
 
         RemoteDesktopPort = 0;
 
+        List<RdClipboardSyncService> clipboardServices;
         lock (_sync)
         {
             _rdSessions.Clear();
             _rdBySlave.Clear();
+            clipboardServices = _rdClipboardServices.Values.ToList();
+            _rdClipboardServices.Clear();
+        }
+
+        foreach (var clipboardService in clipboardServices)
+        {
+            try
+            {
+                clipboardService.Dispose();
+            }
+            catch
+            {
+                // 忽略。
+            }
         }
 
         foreach (var session in GetSessions())
@@ -764,6 +1009,7 @@ public sealed class MasterServer : IAsyncDisposable
         var tasks = new List<Task>();
         if (_acceptTask is not null) tasks.Add(_acceptTask);
         if (_heartbeatTask is not null) tasks.Add(_heartbeatTask);
+        if (_rdStatsTask is not null) tasks.Add(_rdStatsTask);
 
         if (tasks.Count > 0)
         {
@@ -779,6 +1025,7 @@ public sealed class MasterServer : IAsyncDisposable
 
         _acceptTask = null;
         _heartbeatTask = null;
+        _rdStatsTask = null;
 
         lock (_sync)
         {

@@ -32,89 +32,175 @@ public sealed class RdCapturedFrame
 /// 1. 必须使用整个虚拟桌面（多显示器）而非单个屏幕，否则跨屏操作会错位；
 /// 2. 抓屏依赖 GDI 的桌面 DC，会话被锁定（UAC 安全桌面）时抓到的是黑屏；
 /// 3. JPEG 编码器的质量参数即"压缩率"：数值越低体积越小、画质越差。
+/// 4. 画面没变化时返回 null（与采集失败同义：调用方跳过这一帧），
+///    这样静止桌面不需要反复支付抓屏缩略图之外的编码与发送成本。
 /// </summary>
-public sealed class RdScreenCapture
+public sealed class RdScreenCapture : IDisposable
 {
+    /// <summary>脏帧检测用的缩略图尺寸：长边 64，足以反映肉眼可见的移动。</summary>
+    private const int ThumbWidth = 64;
+    private const int ThumbHeight = 36;
+
+    /// <summary>即使画面完全静止，也按这个间隔强制发一帧，保证新接入的主站能立刻拿到画面。</summary>
+    private const long ForceKeyFrameMs = 2000;
+
     private readonly object _sync = new();
-    private Image? _source;
+
+    /// <summary>JPEG 编码器在整个进程里只查一次，避免每帧遍历 GetImageEncoders()。</summary>
+    private static readonly ImageCodecInfo? JpegCodec = FindJpegCodec();
+
+    private Bitmap? _full;
+    private Bitmap? _scaled;
+    private Bitmap? _thumb;
+    private MemoryStream? _jpegBuffer;
+
+    /// <summary>缩略图像素缓冲区，两块轮流用，避免每帧分配。</summary>
+    private byte[]? _thumbCurrent;
+    private byte[]? _thumbPrevious;
+
+    private RdQualityPreset? _lastPreset;
+    private Rectangle _lastBounds;
+    private long _lastSentTicks;
+    private bool _disposed;
+
     /// <summary>
-    /// 抓取一帧画面。返回 null 表示本次采集失败（例如桌面不可访问），调用方应跳过这一帧。
+    /// 抓取一帧画面。返回 null 表示本次没有需要发送的画面（采集失败或画面未变化），
+    /// 调用方应跳过这一帧。
     /// </summary>
     public RdCapturedFrame? Capture(RdQualityPreset preset)
     {
-        try
+        lock (_sync)
         {
-            var bounds = GetVirtualScreenBounds();
-            if (bounds.Width <= 0 || bounds.Height <= 0)
+            if (_disposed)
             {
                 return null;
             }
 
-            // 按缩放比例缩小：先抓全尺寸再缩放，比直接抓取缩放区域更可靠
-            //（某些显卡/远程桌面下 StretchBlt 到目标尺寸会得到黑边）。
-            using var full = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
-            using (var graphics = Graphics.FromImage(full))
-            {
-                graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-            }
-
-            var targetWidth = Math.Max(1, (int)Math.Round(bounds.Width * preset.Scale));
-            var targetHeight = Math.Max(1, (int)Math.Round(bounds.Height * preset.Scale));
-
-            Bitmap scaled;
-            if (targetWidth == bounds.Width && targetHeight == bounds.Height)
-            {
-                scaled = full;
-            }
-            else
-            {
-                scaled = new Bitmap(targetWidth, targetHeight, PixelFormat.Format24bppRgb);
-                using var graphics = Graphics.FromImage(scaled);
-                graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                graphics.DrawImage(full, new Rectangle(0, 0, targetWidth, targetHeight));
-            }
-
             try
             {
-                var jpeg = EncodeJpeg(scaled, preset.Quality);
-                return new RdCapturedFrame(jpeg, scaled.Width, scaled.Height);
-            }
-            finally
-            {
-                if (!ReferenceEquals(scaled, full))
+                var bounds = GetVirtualScreenBounds();
+                if (bounds.Width <= 0 || bounds.Height <= 0)
                 {
-                    scaled.Dispose();
+                    return null;
                 }
+
+                // 复用位图：只在分辨率或缩放档位变化时重建，避免每帧分配 6MB 以上的位图。
+                EnsureBitmap(ref _full, bounds.Width, bounds.Height);
+                using (var graphics = Graphics.FromImage(_full!))
+                {
+                    graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                }
+
+                var targetWidth = Math.Max(1, (int)Math.Round(bounds.Width * preset.Scale));
+                var targetHeight = Math.Max(1, (int)Math.Round(bounds.Height * preset.Scale));
+                Bitmap source;
+                if (targetWidth == bounds.Width && targetHeight == bounds.Height)
+                {
+                    source = _full!;
+                }
+                else
+                {
+                    EnsureBitmap(ref _scaled, targetWidth, targetHeight);
+                    using var graphics = Graphics.FromImage(_scaled!);
+                    // Bilinear 在 0.5 缩放下与 HighQualityBilinear 肉眼差异很小，但快得多。
+                    graphics.InterpolationMode = InterpolationMode.Bilinear;
+                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                    graphics.DrawImage(_full!, new Rectangle(0, 0, targetWidth, targetHeight));
+                    source = _scaled!;
+                }
+
+                var now = Environment.TickCount64;
+                var force = now - _lastSentTicks >= ForceKeyFrameMs
+                            || _thumbPrevious is null
+                            || _lastPreset != preset
+                            || _lastBounds != bounds;
+
+                // 脏帧检测：先缩放成 64×36 的灰度可接受缩略图再逐字节比对。
+                // 这一步只占整帧编码成本的极小一部分，却能跳过绝大多数静止帧。
+                EnsureBitmap(ref _thumb, ThumbWidth, ThumbHeight);
+                using (var graphics = Graphics.FromImage(_thumb!))
+                {
+                    graphics.InterpolationMode = InterpolationMode.Bilinear;
+                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                    graphics.DrawImage(source, new Rectangle(0, 0, ThumbWidth, ThumbHeight));
+                }
+
+                ReadThumbPixels(_thumb!, ref _thumbCurrent);
+                if (!force && _thumbPrevious is not null && _thumbCurrent!.AsSpan().SequenceEqual(_thumbPrevious))
+                {
+                    return null;
+                }
+
+                // 交换缓冲区：刚写入的作为"上一帧"，旧缓冲下一轮复用。
+                (_thumbCurrent, _thumbPrevious) = (_thumbPrevious, _thumbCurrent);
+                _lastPreset = preset;
+                _lastBounds = bounds;
+                _lastSentTicks = now;
+
+                var jpeg = EncodeJpeg(source, preset.Quality);
+                return new RdCapturedFrame(jpeg, source.Width, source.Height);
+            }
+            catch (Exception ex) when (ex is ExternalException or ArgumentException or OutOfMemoryException)
+            {
+                return null;
             }
         }
-        catch (Exception ex) when (ex is System.Runtime.InteropServices.ExternalException
-                                       or ArgumentException or OutOfMemoryException)
+    }
+
+    /// <summary>确保位图存在且尺寸匹配；尺寸变化时重建。</summary>
+    private static void EnsureBitmap(ref Bitmap? field, int width, int height)
+    {
+        if (field is not null && field.Width == width && field.Height == height)
         {
-            return null;
+            return;
+        }
+
+        field?.Dispose();
+        field = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+    }
+
+    /// <summary>把缩略图的像素读进复用缓冲区；缓冲区不足时重建。</summary>
+    private static void ReadThumbPixels(Bitmap bitmap, ref byte[]? buffer)
+    {
+        var region = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+        var data = bitmap.LockBits(region, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var length = data.Stride * data.Height;
+            if (buffer is null || buffer.Length != length)
+            {
+                buffer = new byte[length];
+            }
+
+            Marshal.Copy(data.Scan0, buffer, 0, length);
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
         }
     }
 
     /// <summary>把位图编码为 JPEG；quality 为 0-100 的压缩率（越小体积越小）。</summary>
-    private static byte[] EncodeJpeg(Bitmap bitmap, int quality)
+    private byte[] EncodeJpeg(Bitmap bitmap, int quality)
     {
-        var codec = FindJpegCodec();
-        if (codec is null)
+        if (JpegCodec is null)
         {
             // 理论上不会发生（Windows 自带 JPEG 编码器）；退化为 PNG 以免整条通道瘫掉。
-            using var fallback = new MemoryStream();
-            bitmap.Save(fallback, ImageFormat.Png);
-            return fallback.ToArray();
+            _jpegBuffer ??= new MemoryStream();
+            _jpegBuffer.SetLength(0);
+            bitmap.Save(_jpegBuffer, ImageFormat.Png);
+            return _jpegBuffer.ToArray();
         }
 
-        using var buffer = new MemoryStream();
+        _jpegBuffer ??= new MemoryStream();
+        _jpegBuffer.SetLength(0);
         using (var parameters = new EncoderParameters(1))
         {
             parameters.Param[0] = new EncoderParameter(Encoder.Quality, (long)Math.Clamp(quality, 1, 100));
-            bitmap.Save(buffer, codec, parameters);
+            bitmap.Save(_jpegBuffer, JpegCodec, parameters);
         }
 
-        return buffer.ToArray();
+        return _jpegBuffer.ToArray();
     }
 
     private static ImageCodecInfo? FindJpegCodec()
@@ -162,8 +248,20 @@ public sealed class RdScreenCapture
     {
         lock (_sync)
         {
-            _source?.Dispose();
-            _source = null;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _full?.Dispose();
+            _scaled?.Dispose();
+            _thumb?.Dispose();
+            _jpegBuffer?.Dispose();
+            _full = null;
+            _scaled = null;
+            _thumb = null;
+            _jpegBuffer = null;
         }
     }
 

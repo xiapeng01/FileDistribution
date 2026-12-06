@@ -58,6 +58,23 @@ public sealed class SlaveAgent : IAsyncDisposable
     /// <summary>当前的远程桌面画质档位。</summary>
     private RdQualityPreset _rdQuality = RdQualityPreset.Default;
 
+    /// <summary>当前自动画质控制器；主站回传的丢帧/ping 统计喂给它做升降档决策。</summary>
+    private RdQualityController? _rdQualityController;
+
+    /// <summary>剪贴板同步服务：把本机剪贴板的变化推给主站。</summary>
+    private RdClipboardSyncService? _rdClipboardSync;
+
+    /// <summary>主站是否已开启剪贴板同步（由主站下发 clipSyncMode 通知）。</summary>
+    private bool _rdClipboardSyncEnabled;
+
+    /// <summary>
+    /// 剪贴板同步绑定的会话标识。
+    ///
+    /// 单独记录而不是复用 <see cref="_rdSessionId"/>：会话号是在后台任务里赋值的，
+    /// 而剪贴板开关消息可能先到，用消息里带的会话号更可靠。
+    /// </summary>
+    private ushort _rdClipboardSessionId;
+
     /// <summary>访问密钥：连接主站时出示；为空表示不校验。</summary>
     private string _accessKey = string.Empty;
 
@@ -126,6 +143,12 @@ public sealed class SlaveAgent : IAsyncDisposable
     /// 用于诊断与排查远程桌面的输入问题。
     /// </summary>
     public event Action<RdInputEvent>? RemoteDesktopInputReceived;
+
+    /// <summary>
+    /// 收到主站推来的剪贴板内容（发生在写入本机剪贴板之前）。
+    /// 用于诊断与排查剪贴板同步问题。
+    /// </summary>
+    public event Action<int>? RemoteDesktopClipboardReceived;
 
     private TaskCompletionSource<string?>? _scriptDecisionSource;
 
@@ -334,6 +357,7 @@ public sealed class SlaveAgent : IAsyncDisposable
             IsConnected = false;
             CancelActiveJob(keepPartial: true);
             StopRemoteDesktop();
+            StopClipboardSync();
             try
             {
                 if (_channel is not null)
@@ -427,10 +451,28 @@ public sealed class SlaveAgent : IAsyncDisposable
 
             case MessageTypes.RemoteDesktopClose:
                 StopRemoteDesktop();
+
+                // 会话关闭后剪贴板同步也要停：主站不再接收本机内容，
+                // 否则从站会一直往主站推送剪贴板。
+                StopClipboardSync();
                 return true;
 
             case MessageTypes.InputEvent:
                 HandleRemoteDesktopInput(message.RdSessionId, frame.Payload);
+                return true;
+
+            case MessageTypes.RemoteDesktopStats:
+                HandleRemoteDesktopStats(message);
+                return true;
+
+            case MessageTypes.ClipboardSyncMode:
+                // 主站下发剪贴板同步开关：开启后本机剪贴板变化会推给主站。
+                SetClipboardSyncMode(message.RdClipboardSync, (ushort)message.RdSessionId);
+                return true;
+
+            case MessageTypes.ClipboardSync:
+                // 主站推来的剪贴板内容：写入本机剪贴板。
+                HandleClipboardFromMaster(message.RdSessionId, frame.Payload);
                 return true;
 
             case MessageTypes.Kick:
@@ -458,7 +500,11 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
 
         _rdSessionId = (ushort)Math.Clamp(message.RdSessionId, 1, ushort.MaxValue);
-        _rdQuality = RdQualityPreset.ByIndex(message.Quality);
+
+        // 4/5 为自动档位：从站按实际采集+编码耗时在候选预设间升降档。
+        var quality = new RdQualityController(message.Quality);
+        _rdQualityController = quality;
+        _rdQuality = quality.Current;
 
         // 主站地址：优先用握手时用的 host；解析失败时退回本机路由判断。
         if (!TryResolveMasterAddress(out var masterAddress))
@@ -473,7 +519,9 @@ public sealed class SlaveAgent : IAsyncDisposable
         _rdSender = sender;
         _rdCts = cts;
 
-        var interval = TimeSpan.FromSeconds(1.0 / Math.Max(1, _rdQuality.Fps));
+        // 固定档位沿用预设帧率；自动档位每帧按当前探测到的档位取目标间隔。
+        var fixedInterval = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / Math.Max(1, _rdQuality.Fps));
+        var frameClock = Stopwatch.StartNew();
 
         _rdTask = Task.Run(async () =>
         {
@@ -481,9 +529,20 @@ public sealed class SlaveAgent : IAsyncDisposable
             {
                 while (!cts.IsCancellationRequested)
                 {
-                    var frame = _rdCapture.Capture(_rdQuality);
+                    frameClock.Restart();
+
+                    var preset = quality.Current;
+                    var frameInterval = quality.IsAuto
+                        ? TimeSpan.FromMilliseconds(quality.TargetIntervalMs)
+                        : fixedInterval;
+                    var captureSw = Stopwatch.StartNew();
+                    var frame = _rdCapture.Capture(preset);
+                    captureSw.Stop();
                     if (frame is not null)
                     {
+                        // 只有真正编码并发出去的帧才计入自动档位的负载评估。
+                        quality.Observe(captureSw.Elapsed.TotalMilliseconds);
+                        _rdQuality = preset;
                         try
                         {
                             await sender.SendFrameAsync(_rdSessionId, frame.Jpeg, frame.Width, frame.Height,
@@ -501,7 +560,12 @@ public sealed class SlaveAgent : IAsyncDisposable
                         }
                     }
 
-                    await Task.Delay(interval, cts.Token).ConfigureAwait(false);
+                    // 扣掉本帧已耗去的采集/编码时间，避免"固定间隔 + 编码耗时"叠加导致帧率下滑。
+                    var remaining = frameInterval - frameClock.Elapsed;
+                    if (remaining > TimeSpan.Zero)
+                    {
+                        await Task.Delay(remaining, cts.Token).ConfigureAwait(false);
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -514,10 +578,19 @@ public sealed class SlaveAgent : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        _log.Info($"远程桌面推流已启动（会话 {_rdSessionId}，画质 {_rdQuality.Name}，{_rdQuality.Fps}fps → {masterAddress}:{_masterRdPort}）。");
+        var qualityText = quality.IsAuto
+            ? $"{quality.Mode}（质量 {quality.Current.Quality}，缩放 {quality.Current.Scale:P0}）"
+            : $"{quality.Current.Name}，{quality.Current.Fps}fps";
+        _log.Info($"远程桌面推流已启动（会话 {_rdSessionId}，画质 {qualityText} → {masterAddress}:{_masterRdPort}）。");
     }
 
-    /// <summary>停止远程桌面推流。</summary>
+    /// <summary>
+    /// 停止远程桌面推流。
+    ///
+    /// 注意：这里不碰剪贴板同步。开启会话时会先调用本方法清理上一轮的推流状态，
+    /// 而剪贴板同步开关是主站单独下发的消息，两者生命周期不同；
+    /// 若在这里一并关掉，会把主站刚开启的剪贴板同步误杀。
+    /// </summary>
     private void StopRemoteDesktop()
     {
         var cts = _rdCts;
@@ -525,6 +598,7 @@ public sealed class SlaveAgent : IAsyncDisposable
 
         _rdCts = null;
         _rdSender = null;
+        _rdQualityController = null;
 
         // 会话号一并作废：此后到达的输入事件属于已关闭的会话，必须丢弃，
         // 否则主站关闭远程桌面后，从站桌面仍会被注入按键与鼠标操作。
@@ -549,6 +623,113 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
 
         cts?.Dispose();
+    }
+
+    /// <summary>
+    /// 主站回传的画面通道统计：会话号匹配时才喂给当前控制器，
+    /// 避免上一会话的统计影响新会话的档位判断。
+    /// </summary>
+    private void HandleRemoteDesktopStats(Envelope message)
+    {
+        if (message.RdSessionId <= 0 || message.RdSessionId != _rdSessionId)
+        {
+            return;
+        }
+
+        _rdQualityController?.ObserveNetwork(message.RdLossRate, message.RdThroughputMbps);
+    }
+
+    /// <summary>停止剪贴板同步（会话关闭或开关关闭时调用）。</summary>
+    private void StopClipboardSync()
+    {
+        _rdClipboardSyncEnabled = false;
+        _rdClipboardSessionId = 0;
+        _rdClipboardSync?.Dispose();
+        _rdClipboardSync = null;
+    }
+
+    /// <summary>
+    /// 主站下发剪贴板同步开关。
+    ///
+    /// 开启后本机剪贴板的变化会推给主站；关闭时停止轮询，
+    /// 避免主站已经关掉开关却还在接收本机内容。
+    /// </summary>
+    private void SetClipboardSyncMode(bool enabled, ushort sessionId)
+    {
+        _log.Info($"收到主站的剪贴板同步开关：{(enabled ? "开启" : "关闭")}（会话 {sessionId}）。");
+
+        if (!enabled)
+        {
+            StopClipboardSync();
+            return;
+        }
+
+        _rdClipboardSyncEnabled = true;
+        _rdClipboardSessionId = sessionId;
+
+        if (_rdClipboardSync is null)
+        {
+            _rdClipboardSync = new RdClipboardSyncService(
+                async (payload, ct) => await SendClipboardToMasterAsync(payload, ct).ConfigureAwait(false),
+                msg => _log.Info(msg));
+        }
+
+        _rdClipboardSync.Start();
+    }
+
+    /// <summary>把本机剪贴板内容推给主站。</summary>
+    private async Task SendClipboardToMasterAsync(byte[] payload, CancellationToken cancellationToken)
+    {
+        var sessionId = _rdClipboardSessionId;
+        if (sessionId <= 0)
+        {
+            // 剪贴板同步没有绑定到任何会话，没有可关联的主站会话。
+            return;
+        }
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipboardSync,
+                RdSessionId = sessionId
+            }, payload).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"向主站发送剪贴板内容失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>处理主站推来的剪贴板内容：写入本机剪贴板。</summary>
+    private void HandleClipboardFromMaster(int rdSessionId, ReadOnlyMemory<byte> payload)
+    {
+        // 通知订阅者（便于诊断剪贴板同步链路是否正常）。
+        RemoteDesktopClipboardReceived?.Invoke(rdSessionId);
+
+        if (!_rdClipboardSyncEnabled)
+        {
+            return;
+        }
+
+        var sessionId = _rdClipboardSessionId;
+        if (sessionId > 0 && rdSessionId > 0 && rdSessionId != sessionId)
+        {
+            // 会话号不匹配：属于已关闭的会话，直接丢弃。
+            return;
+        }
+
+        try
+        {
+            if (_rdClipboardSync?.ApplyRemote(payload) == true)
+            {
+                _log.Info("已接收主站的剪贴板内容并写入本机剪贴板。");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"处理主站的剪贴板内容失败：{ex.Message}");
+        }
     }
 
     /// <summary>
@@ -2487,6 +2668,21 @@ public sealed class SlaveAgent : IAsyncDisposable
                 // 忽略。
             }
         }
+
+        // 先停掉推流并等待其退出，再释放采集器缓存的位图与编码器资源。
+        if (_rdTask is not null)
+        {
+            try
+            {
+                await _rdTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 忽略。
+            }
+        }
+
+        _rdCapture.Dispose();
 
         _cts?.Dispose();
         CancelActiveJob(keepPartial: true);

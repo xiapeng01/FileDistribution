@@ -3,6 +3,7 @@ using System.IO;
 using System.Windows.Input;
 using System.Windows.Media.Imaging;
 using FileDistribution.Common;
+using FileDistribution.Core.Input;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Remote;
 using FileDistribution.Services;
@@ -26,7 +27,8 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     private BitmapSource? _frame;
     private string _statusText = "正在连接…";
     private string _infoText = string.Empty;
-    private int _qualityIndex = 1;
+    /// <summary>当前画质档位：默认「低」，与 <see cref="RdQualityPreset.Default"/> 保持一致。</summary>
+    private int _qualityIndex = RdQualityPreset.Default.PresetIndex;
     private long _frameBytes;
     private double _fps;
     private bool _controlEnabled = true;
@@ -45,6 +47,9 @@ public sealed class RemoteDesktopViewModel : ObservableObject
 
     /// <summary>系统级键盘屏蔽是否可用（低级键盘钩子能否成功安装）。</summary>
     private bool _keyboardExclusiveAvailable = true;
+
+    /// <summary>是否启用剪贴板双向同步（默认开启）。</summary>
+    private bool _clipboardSyncEnabled = true;
 
     /// <summary>
     /// 已转发按下、但尚未收到抬起事件的按键。
@@ -71,7 +76,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     public string Title => $"远程桌面 — {_slave.Name}（{_slave.MachineName}）";
 
     /// <summary>画质档位名称列表。</summary>
-    public IReadOnlyList<string> QualityNames { get; } = RdQualityPreset.Presets.Select(p => p.Name).ToList();
+    public IReadOnlyList<string> QualityNames { get; } = RdQualityPreset.Names;
 
     /// <summary>当前画面。</summary>
     public BitmapSource? Frame
@@ -109,11 +114,16 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             if (SetProperty(ref _controlEnabled, value))
             {
                 OnPropertyChanged(nameof(ControlHint));
+                OnPropertyChanged(nameof(ControlButtonText));
+                NotifyCaptureState();
             }
         }
     }
 
     public string ControlHint => ControlEnabled ? "正在控制从站桌面" : "已暂停控制（画面仍在接收）";
+
+    /// <summary>控制按钮文字：随状态在「暂停控制」与「恢复控制」之间切换。</summary>
+    public string ControlButtonText => ControlEnabled ? "暂停控制" : "恢复控制";
 
     /// <summary>
     /// 鼠标是否位于远程桌面画面范围内。
@@ -128,35 +138,56 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         {
             if (SetProperty(ref _mouseOverScreen, value))
             {
-                OnPropertyChanged(nameof(KeyboardHint));
+                NotifyCaptureState();
             }
         }
     }
 
-    /// <summary>键盘提示：说明当前按键会发往哪里。</summary>
-    public string KeyboardHint
+    /// <summary>当前是否正在接管本机键盘（本机按键被吞掉并转发到从站）。</summary>
+    public bool IsCapturing { get; private set; }
+
+    /// <summary>接管状态说明：接管中，或未接管的具体原因。</summary>
+    public string CaptureStatusText { get; private set; } = "键盘未接管：尚未初始化";
+
+    /// <summary>
+    /// 由窗口刷新键盘接管状态。
+    ///
+    /// "窗口是否为前台""焦点是否落在本机输入控件"这两项只有窗口自己知道，
+    /// 由窗口在轮询时一并送进来，界面据此显示接管指示灯与原因。
+    /// </summary>
+    public void UpdateCaptureState(bool isForeground, bool localInputFocused)
     {
-        get
+        var reason = KeyboardCapturePolicy.DescribeWhyNot(
+            ControlEnabled,
+            KeyboardExclusive,
+            KeyboardExclusiveAvailable,
+            isForeground,
+            localInputFocused,
+            MouseOverScreen);
+
+        var capturing = reason is null;
+        if (capturing != IsCapturing)
         {
-            if (!ControlEnabled)
-            {
-                return "已暂停控制";
-            }
-
-            if (!KeyboardExclusiveAvailable)
-            {
-                return "系统级键盘屏蔽不可用（仅转发到从站）";
-            }
-
-            if (!MouseOverScreen)
-            {
-                return "鼠标移入画面后键盘输入到从站";
-            }
-
-            return KeyboardExclusive
-                ? "键盘已输入到从站（本机键盘已屏蔽，移出画面可恢复）"
-                : "键盘已输入到从站";
+            IsCapturing = capturing;
         }
+
+        var text = capturing
+            ? "本机键盘已屏蔽（移出画面可恢复），按键发往从站"
+            : $"未接管：{reason}（按键留在本机）";
+        if (text != CaptureStatusText)
+        {
+            CaptureStatusText = text;
+        }
+
+        OnPropertyChanged(nameof(IsCapturing));
+        OnPropertyChanged(nameof(CaptureStatusText));
+    }
+
+    /// <summary>接管相关状态变化时统一刷新界面。</summary>
+    private void NotifyCaptureState()
+    {
+        OnPropertyChanged(nameof(IsCapturing));
+        OnPropertyChanged(nameof(CaptureStatusText));
     }
 
     /// <summary>
@@ -175,7 +206,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         {
             if (SetProperty(ref _keyboardExclusive, value))
             {
-                OnPropertyChanged(nameof(KeyboardHint));
+                NotifyCaptureState();
 
                 // 关闭屏蔽时，若此前有键被按下，必须补发抬起，否则远端会残留"按住不放"。
                 if (!value)
@@ -199,8 +230,48 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         {
             if (SetProperty(ref _keyboardExclusiveAvailable, value))
             {
-                OnPropertyChanged(nameof(KeyboardHint));
+                NotifyCaptureState();
             }
+        }
+    }
+
+    /// <summary>
+    /// 是否启用剪贴板双向同步。
+    ///
+    /// 开启后：主站与从站之间的剪贴板内容互相同步——
+    /// 文本、文件（文件会连内容一起传过去并在对端落地）以及位图、自定义格式等原始内容都支持。
+    /// </summary>
+    public bool ClipboardSyncEnabled
+    {
+        get => _clipboardSyncEnabled;
+        set
+        {
+            if (SetProperty(ref _clipboardSyncEnabled, value))
+            {
+                OnPropertyChanged(nameof(ClipboardSyncHint));
+                _ = ApplyClipboardSyncAsync(value);
+            }
+        }
+    }
+
+    /// <summary>剪贴板同步状态说明。</summary>
+    public string ClipboardSyncHint => ClipboardSyncEnabled
+        ? "剪贴板双向同步已开启"
+        : "剪贴板同步已关闭";
+
+    /// <summary>把剪贴板同步开关应用到当前会话（切换会话时需要重新下发）。</summary>
+    private async Task ApplyClipboardSyncAsync(bool enabled)
+    {
+        try
+        {
+            await _server.SetClipboardSyncEnabledAsync(_slave, enabled).ConfigureAwait(false);
+            _log.Info(enabled
+                ? $"已开启与 {_slave.Name} 的剪贴板同步。"
+                : $"已关闭与 {_slave.Name} 的剪贴板同步。");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"设置与 {_slave.Name} 的剪贴板同步失败：{ex.Message}");
         }
     }
 
@@ -277,6 +348,9 @@ public sealed class RemoteDesktopViewModel : ObservableObject
 
         _sessionId = sessionId.Value;
         StatusText = "正在接收画面…";
+
+        // 会话建立后再下发剪贴板同步开关：此时从站已经有会话号，能把内容关联到正确的会话。
+        await ApplyClipboardSyncAsync(_clipboardSyncEnabled).ConfigureAwait(false);
     }
 
     /// <summary>收到一帧画面。</summary>
@@ -396,7 +470,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             _ => -1
         };
 
-        if (index < 0 || index >= RdQualityPreset.Presets.Count || index == _qualityIndex)
+        if (index < 0 || index >= QualityNames.Count || index == _qualityIndex)
         {
             return;
         }
@@ -404,8 +478,8 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         _qualityIndex = index;
         OnPropertyChanged(nameof(QualityIndex));
 
-        var preset = RdQualityPreset.ByIndex(index);
-        StatusText = $"正在切换到「{preset.Name}」画质…";
+        // 自动档位没有对应的固定预设，直接用下拉项名称显示。
+        StatusText = $"正在切换到「{QualityNames[index]}」画质…";
 
         // 会话重建：期间旧会话的关闭事件不应提示"会话已结束"。
         _switchingSession = true;
@@ -424,6 +498,9 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         {
             _switchingSession = false;
         }
+
+        // 会话重建后剪贴板同步要重新下发：新会话的会话号与旧的不同。
+        await ApplyClipboardSyncAsync(_clipboardSyncEnabled).ConfigureAwait(false);
     }
 
     /// <summary>向从站发送一段文本。</summary>

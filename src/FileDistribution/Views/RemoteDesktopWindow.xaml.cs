@@ -68,11 +68,20 @@ public partial class RemoteDesktopWindow : Window
     /// <summary>鼠标是否还在本窗口内（由 WM_MOUSELEAVE 置否）。</summary>
     private bool _mouseInsideWindow = true;
 
-    /// <summary>焦点是否落在本机的输入控件上（文本框、下拉框）。</summary>
-    private bool _localInputFocused;
-
     /// <summary>本窗口的窗口句柄（用于判断本窗口是否为前台窗口）。</summary>
     private IntPtr _windowHandle;
+
+    /// <summary>
+    /// 钩子重装间隔。
+    ///
+    /// WH_KEYBOARD_LL 钩子若因回调超时（UI 线程繁忙超过 1 秒）被系统摘除，
+    /// 不会自动恢复，而且句柄仍然"有效"——不重装就会一直失去屏蔽能力，
+    /// 表现为"用着用着 Alt+Tab 突然就不生效了"。
+    /// </summary>
+    private static readonly TimeSpan HookReinstallInterval = TimeSpan.FromSeconds(15);
+
+    /// <summary>钩子最近一次成功安装的时刻。</summary>
+    private DateTime _lastHookInstallUtc = DateTime.MinValue;
 
     public RemoteDesktopWindow(RemoteDesktopViewModel viewModel)
     {
@@ -117,11 +126,8 @@ public partial class RemoteDesktopWindow : Window
         PreviewKeyDown += OnWindowKeyDown;
         PreviewKeyUp += OnWindowKeyUp;
 
-        // 本机输入控件获得焦点时，按键属于本机，不应被远端接管。
-        RemoteTextInput.GotFocus += OnLocalInputGotFocus;
-        RemoteTextInput.LostFocus += OnLocalInputLostFocus;
-        QualityCombo.GotFocus += OnLocalInputGotFocus;
-        QualityCombo.LostFocus += OnLocalInputLostFocus;
+        // 本机输入控件的焦点判定改为按当前键盘焦点实时查询（见 IsLocalInputFocused），
+        // 不再逐个控件注册 GotFocus/LostFocus——漏掉的控件会导致按键被误吞。
 
         // 键盘屏蔽开关变化时需要安装/卸载系统级钩子。
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
@@ -247,26 +253,14 @@ public partial class RemoteDesktopWindow : Window
     /// <summary>判断该"按下"按键是否应由本窗口接管（转发到从站并屏蔽本机输入）。</summary>
     private bool ShouldCaptureLocalKeyboard()
     {
-        if (!_viewModel.ControlEnabled)
-        {
-            return false;
-        }
-
-        // 本窗口不是前台窗口时，用户正在别的程序里输入，绝不能吞掉。
-        if (!IsForegroundWindow())
-        {
-            return false;
-        }
-
-        // 焦点在本机的输入控件上时（文本框、下拉框），按键归本机所有。
-        if (_localInputFocused)
-        {
-            return false;
-        }
-
-        // 鼠标必须在远程桌面画面范围内：停在画面里才表示正在操作远端。
-        // 用 ViewModel 的公开状态（由鼠标移动与兜底轮询共同维护），便于外部诊断。
-        return _viewModel.MouseOverScreen;
+        // 判定条件集中到策略类，界面显示的"为什么没接管"与实际行为用的是同一套条件。
+        return KeyboardCapturePolicy.ShouldCapture(
+            _viewModel.ControlEnabled,
+            _viewModel.KeyboardExclusive,
+            _viewModel.KeyboardExclusiveAvailable,
+            IsForegroundWindow(),
+            IsLocalInputFocused(),
+            _viewModel.MouseOverScreen);
     }
 
     /// <summary>按需安装/卸载系统级键盘钩子。</summary>
@@ -279,12 +273,7 @@ public partial class RemoteDesktopWindow : Window
                 return;
             }
 
-            _keyboardHook.Filter = OnKeyboardFilter;
-            if (!_keyboardHook.Install())
-            {
-                _keyboardHook.Filter = null;
-                _viewModel.SetKeyboardExclusiveAvailable(false);
-            }
+            InstallKeyboardHook();
         }
         else
         {
@@ -293,6 +282,39 @@ public partial class RemoteDesktopWindow : Window
             _swallowedKeys.Clear();
         }
     }
+
+    /// <summary>安装系统级键盘钩子；失败时把开关置回关闭并提示用户。</summary>
+    private void InstallKeyboardHook()
+    {
+        _keyboardHook.Filter = OnKeyboardFilter;
+        if (!_keyboardHook.Install())
+        {
+            _keyboardHook.Filter = null;
+            _viewModel.SetKeyboardExclusiveAvailable(false);
+            return;
+        }
+
+        _lastHookInstallUtc = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// 重装系统级键盘钩子。
+    ///
+    /// 钩子被系统摘除后句柄仍显示有效，必须重装才能恢复屏蔽能力。
+    /// 重装会打断按下/抬起的配对关系，因此先把远端仍按住的键释放掉，避免远端卡键。
+    /// </summary>
+    private void ReinstallKeyboardHook()
+    {
+        _viewModel.ReleaseHeldKeys();
+        _swallowedKeys.Clear();
+
+        _keyboardHook.Uninstall();
+        InstallKeyboardHook();
+    }
+
+    /// <summary>焦点是否落在本机的输入控件上（此时按键归本机所有）。</summary>
+    private static bool IsLocalInputFocused()
+        => LocalInputFocus.IsLocalInputElement(Keyboard.FocusedElement);
 
     /// <summary>本窗口是否是当前的前台窗口（唯一能接收键盘输入的窗口）。</summary>
     private bool IsForegroundWindow()
@@ -307,12 +329,7 @@ public partial class RemoteDesktopWindow : Window
         }
     }
 
-    private void OnLocalInputGotFocus(object sender, RoutedEventArgs e) => _localInputFocused = true;
-
-    private void OnLocalInputLostFocus(object sender, RoutedEventArgs e) => _localInputFocused = false;
-
     #endregion
-
     /// <summary>
     /// 鼠标当前是否落在远程桌面画面范围内。
     ///
@@ -461,6 +478,17 @@ public partial class RemoteDesktopWindow : Window
     private void OnMousePollTick(object? sender, EventArgs e)
     {
         _viewModel.SetMouseOverScreen(IsMouseOverScreen());
+
+        // 刷新接管状态：窗口是否为前台、焦点是否落在本机输入控件只有窗口知道，
+        // 界面据此显示接管指示灯与"为什么没接管"的原因。
+        _viewModel.UpdateCaptureState(IsForegroundWindow(), IsLocalInputFocused());
+
+        // 钩子可能被系统摘除而句柄仍显示有效，定期重装以恢复屏蔽能力。
+        if (_viewModel.KeyboardExclusive && _keyboardHook.IsInstalled &&
+            DateTime.UtcNow - _lastHookInstallUtc >= HookReinstallInterval)
+        {
+            ReinstallKeyboardHook();
+        }
     }
 
     /// <summary>

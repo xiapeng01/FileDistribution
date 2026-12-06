@@ -15,6 +15,181 @@
         <KeyBinding Key="Escape" Command="{Binding CloseCommand}" />
     </Window.InputBindings>
 
+    <Window.Resources>
+        <!-- 通用深色按钮：圆角 + 悬停/按下反馈 -->
+        <Style x:Key="RdButton" TargetType="Button">
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Padding" Value="14,0" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="#E2E8F0" />
+            <Setter Property="Background" Value="#334155" />
+            <Setter Property="BorderBrush" Value="#475569" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6" SnapsToDevicePixels="True">
+                            <Grid>
+                                <ContentPresenter Margin="{TemplateBinding Padding}"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  RecognizesAccessKey="True" />
+                                <!-- 悬停/按下用半透明覆盖层，保留按钮本身的状态色 -->
+                                <Border x:Name="Overlay" Background="Transparent" IsHitTestVisible="False" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Overlay" Property="Background" Value="#14FFFFFF" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Overlay" Property="Background" Value="#33000000" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#60A5FA" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 强调按钮：蓝色主操作 -->
+        <Style x:Key="RdAccentButton" TargetType="Button" BasedOn="{StaticResource RdButton}">
+            <Setter Property="Background" Value="#1D4ED8" />
+            <Setter Property="BorderBrush" Value="#3B82F6" />
+            <Setter Property="Foreground" Value="#F8FAFC" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+
+        <!-- 控制按钮：正常蓝底（暂停控制），暂停后橙底（恢复控制） -->
+        <Style x:Key="RdControlButton" TargetType="Button" BasedOn="{StaticResource RdAccentButton}">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ControlEnabled}" Value="False">
+                    <Setter Property="Background" Value="#B45309" />
+                    <Setter Property="BorderBrush" Value="#F59E0B" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- 下拉项 -->
+        <Style x:Key="RdComboBoxItem" TargetType="ComboBoxItem">
+            <Setter Property="Foreground" Value="#E2E8F0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4" Margin="2,1" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#334155" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#1D4ED8" />
+                                <Setter Property="Foreground" Value="#FFFFFF" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 深色下拉框：圆角边框、自绘箭头、深色弹出层 -->
+        <Style x:Key="RdComboBox" TargetType="ComboBox">
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Width" Value="132" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="#E2E8F0" />
+            <Setter Property="Background" Value="#0F172A" />
+            <Setter Property="BorderBrush" Value="#475569" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="ItemContainerStyle" Value="{StaticResource RdComboBoxItem}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="6" SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="22" />
+                                    </Grid.ColumnDefinitions>
+                                    <ContentPresenter Grid.Column="0" Margin="9,0,0,0"
+                                                      Content="{TemplateBinding SelectionBoxItem}"
+                                                      ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                                      ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"
+                                                      HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                      IsHitTestVisible="False" />
+                                    <Path Grid.Column="1" Data="M 0 0 L 4 4 L 8 0 Z" Fill="#94A3B8"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                            <!-- 覆盖整个选择框，负责点击展开/收起下拉 -->
+                            <ToggleButton x:Name="DropDownToggle"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                          Background="Transparent" BorderThickness="0"
+                                          Focusable="False" ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="Transparent" />
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <Popup x:Name="PART_Popup" Placement="Bottom"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                                <Border Background="#1E293B" BorderBrush="#475569" BorderThickness="1"
+                                        CornerRadius="6" Margin="0,2,0,0"
+                                        MinWidth="{TemplateBinding ActualWidth}"
+                                        MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                                  HorizontalScrollBarVisibility="Disabled">
+                                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained" />
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#64748B" />
+                            </Trigger>
+                            <Trigger Property="IsDropDownOpen" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#3B82F6" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#3B82F6" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -40,21 +215,43 @@
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="画质" Foreground="#94A3B8" FontSize="12" Margin="0,0,8,0" VerticalAlignment="Center" />
-                    <ComboBox x:Name="QualityCombo" Width="92" Height="28" FontSize="12"
+                    <!-- OneTime：仅用视图模型的初始值选中「低」，之后选中项变化仍由 SelectionChanged 走 QualityCommand，
+                         避免双向绑定先把 QualityIndex 改掉，导致 ChangeQuality 误判为“未变化”而不重建会话。 -->
+                    <ComboBox x:Name="QualityCombo" Style="{StaticResource RdComboBox}"
                               ItemsSource="{Binding QualityNames}"
-                              SelectionChanged="OnQualityChanged" />
+                              SelectedIndex="{Binding QualityIndex, Mode=OneTime}"
+                              SelectionChanged="OnQualityChanged"
+                              ToolTip="画面质量档位，切换后会重新建立推流会话。&#10;自动(画质优先)：按实测丢帧率逐级升档，始终保持全分辨率，在质量 95→66、帧率 30→15fps 间调整，不会发糊。&#10;自动(帧率优先)：同样按带宽探测升降档，最高 60fps 全分辨率，负载高时降质量与分辨率保流畅。&#10;主站每 2 秒经 TCP 回传丢帧率与吞吐作为探测依据。" />
                     <CheckBox x:Name="ExclusiveCheckBox" Margin="12,0,0,0" VerticalAlignment="Center"
                               Style="{StaticResource ThemeCheckBox}"
                               Foreground="#E2E8F0" FontSize="12"
                               Content="屏蔽本机键盘"
                               IsChecked="{Binding KeyboardExclusive, Mode=TwoWay}"
-                              ToolTip="开启后：鼠标在远程桌面画面内时，本机键盘输入会被完全屏蔽（Alt+Tab、Win 等系统快捷键也无效），按键只发给从站。&#10;把鼠标移出画面即可恢复本机键盘。" />
-                    <Button Content="暂停控制" Margin="8,0,0,0" Height="28" Padding="12,0" FontSize="12"
-                            Foreground="#E2E8F0" Background="#334155" BorderBrush="#475569"
-                            Command="{Binding ToggleControlCommand}" />
-                    <Button Content="关闭" Margin="8,0,0,0" Height="28" Padding="14,0" FontSize="12"
-                            Foreground="#E2E8F0" Background="#334155" BorderBrush="#475569"
-                            Command="{Binding CloseCommand}" />
+                              ToolTip="开启后：鼠标在远程桌面画面内时，本机键盘输入会被完全屏蔽（Alt+Tab、Win 等系统快捷键也无效），按键只发给从站。&#10;把鼠标移出画面即可恢复本机键盘。&#10;注意：Ctrl+Alt+Del、Win+L 等系统安全序列由操作系统直接接管，任何程序都无法拦截。" />
+                    <CheckBox x:Name="ClipboardSyncCheckBox" Margin="12,0,0,0" VerticalAlignment="Center"
+                              Style="{StaticResource ThemeCheckBox}"
+                              Foreground="#E2E8F0" FontSize="12"
+                              Content="剪贴板同步"
+                              IsChecked="{Binding ClipboardSyncEnabled, Mode=TwoWay}"
+                              ToolTip="开启后：主站与从站的剪贴板内容互相同步。&#10;支持文本、文件（文件内容会一并传过去并在对端落地，可直接粘贴使用）以及位图、自定义格式等原始内容。&#10;同步走可靠的 TCP 连接，不会丢内容。" />
+                    <!-- 接管状态指示灯：亮=本机键盘正在被屏蔽并发送到从站 -->
+                    <Ellipse Width="9" Height="9" Margin="12,0,0,0" VerticalAlignment="Center"
+                             ToolTip="{Binding CaptureStatusText}">
+                        <Ellipse.Style>
+                            <Style TargetType="Ellipse">
+                                <Setter Property="Fill" Value="#475569" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsCapturing}" Value="True">
+                                        <Setter Property="Fill" Value="#22C55E" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Ellipse.Style>
+                    </Ellipse>
+                    <Button Content="{Binding ControlButtonText}" Margin="8,0,0,0"
+                            Style="{StaticResource RdControlButton}"
+                            Command="{Binding ToggleControlCommand}"
+                            ToolTip="暂停后画面继续接收，但本机鼠标键盘不再转发到从站" />
                 </StackPanel>
             </Grid>
         </Border>
@@ -65,9 +262,21 @@
                 <Image x:Name="ScreenImage" Source="{Binding Frame}" Stretch="Uniform"
                        RenderOptions.BitmapScalingMode="HighQuality" />
 
+                <!-- 尚未收到首帧时才显示提示；首帧到达后由 Frame 的非空状态自动隐藏。 -->
                 <TextBlock Text="等待画面…" Foreground="#475569" FontSize="15"
                            HorizontalAlignment="Center" VerticalAlignment="Center"
-                           IsHitTestVisible="False" />
+                           IsHitTestVisible="False">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Collapsed" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Frame}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Visible" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
 
                 <!-- 拖放提示 -->
                 <Border Background="#0F172ACC" CornerRadius="10" Padding="24,16"
@@ -100,13 +309,15 @@
                     <TextBox x:Name="RemoteTextInput" Width="220" Height="26" Margin="8,0,0,0" FontSize="12"
                              Background="#0F172A" Foreground="#E2E8F0" BorderBrush="#475569"
                              KeyDown="OnTextInputKeyDown" />
-                    <Button Content="发送" Margin="8,0,0,0" Height="26" Padding="12,0" FontSize="12"
-                            Foreground="#E2E8F0" Background="#334155" BorderBrush="#475569"
+                    <Button Content="发送" Margin="8,0,0,0" Height="26" Padding="12,0"
+                            Style="{StaticResource RdAccentButton}"
                             Click="OnSendTextClick" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding KeyboardHint}" Foreground="#64748B" FontSize="11.5"
+                    <TextBlock Text="{Binding CaptureStatusText}" Foreground="#64748B" FontSize="11.5"
+                               VerticalAlignment="Center" Margin="0,0,14,0" />
+                    <TextBlock Text="{Binding ClipboardSyncHint}" Foreground="#64748B" FontSize="11.5"
                                VerticalAlignment="Center" Margin="0,0,14,0" />
                     <TextBlock Text="{Binding ControlHint}" Foreground="#64748B" FontSize="11.5"
                                VerticalAlignment="Center" />

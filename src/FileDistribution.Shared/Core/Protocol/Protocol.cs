@@ -81,6 +81,15 @@ public static class MessageTypes
 
     /// <summary>远程桌面会话关闭（主站 → 从站，走现有 TCP 可靠连接）。</summary>
     public const string RemoteDesktopClose = "rdClose";
+
+    /// <summary>远程桌面画面通道统计（主站 → 从站，走现有 TCP 可靠连接）。</summary>
+    public const string RemoteDesktopStats = "rdStats";
+
+    /// <summary>剪贴板内容同步（主站 ⇄ 从站，走现有 TCP 可靠连接，负载是序列化后的剪贴板内容）。</summary>
+    public const string ClipboardSync = "clipSync";
+
+    /// <summary>剪贴板同步开关（主站 → 从站，走现有 TCP 可靠连接）。</summary>
+    public const string ClipboardSyncMode = "clipSyncMode";
 }
 
 /// <summary>所有消息共用的信封结构，二进制负载由帧协议单独携带。</summary>
@@ -173,12 +182,27 @@ public sealed class Envelope
 
     /// <summary>
     /// 远程桌面画面参数（主站 → 从站）：
-    /// Percent 存画质档位序号，Message 存可选的 JSON 参数（缩放比例等）。
+    /// Quality 存画质档位序号：0-3 为固定档，4 为自动(画质优先)，5 为自动(帧率优先)。
+    /// Message 存可选的 JSON 参数（缩放比例等）。
     /// </summary>
     public int Quality { get; set; }
 
+    /// <summary>远程桌面画面通道的丢帧率（0-1，主站统计后回传给从站）。</summary>
+    public double RdLossRate { get; set; }
+
+    /// <summary>远程桌面画面通道的实测吞吐（Mbps，主站统计后回传给从站）。</summary>
+    public double RdThroughputMbps { get; set; }
+
     /// <summary>远程桌面会话标识（主站 ↔ 从站，用于把画面帧与输入事件关联到同一次会话）。</summary>
     public int RdSessionId { get; set; }
+
+    /// <summary>
+    /// 剪贴板同步开关（主站 → 从站，走 clipSyncMode 消息）。
+    ///
+    /// 单独用字段而不是复用 Accepted：Accepted 在握手应答里表示"是否接受连接"，
+    /// 混用会让协议含义变得含糊。
+    /// </summary>
+    public bool RdClipboardSync { get; set; }
 
     /// <summary>transferring / verifying / extracting</summary>
     public string? Stage { get; set; }

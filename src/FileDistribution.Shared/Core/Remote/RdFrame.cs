@@ -27,6 +27,20 @@ public sealed record RdQualityPreset(string Name, int Quality, double Scale, int
     /// <summary>默认档位（低：约 2.4 MB/s，局域网与一般广域网都够用）。</summary>
     public static RdQualityPreset Default { get; } = Presets[1];
 
+    /// <summary>自动档位序号：自动(画质优先)。</summary>
+    public const int AutoQualityFirst = 4;
+
+    /// <summary>自动档位序号：自动(帧率优先)。</summary>
+    public const int AutoFrameRateFirst = 5;
+
+    /// <summary>下拉框的全部选项：4 个固定档 + 2 个自动档。</summary>
+    public static readonly IReadOnlyList<string> Names =
+    [
+        .. Presets.Select(p => p.Name),
+        "自动(画质优先)",
+        "自动(帧率优先)"
+    ];
+
     /// <summary>按序号取预设；越界时回退到默认档。</summary>
     public static RdQualityPreset ByIndex(int index)
         => index >= 0 && index < Presets.Count ? Presets[index] : Default;
