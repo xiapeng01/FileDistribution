@@ -211,6 +211,17 @@
                     </Grid>
                 </StackPanel>
             </Border>
+
+            <!-- 拖放上传到主站 -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="拖放上传" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="把文件或文件夹拖到本窗口任意位置，即可上传给主站；主站会把它保存到鼠标所在窗口打开的目录。"
+                               Style="{StaticResource Caption}" Margin="0,4,0,10" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding DropStatus}" Style="{StaticResource Caption}"
+                               TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
         </StackPanel>
     </ScrollViewer>
 </UserControl>

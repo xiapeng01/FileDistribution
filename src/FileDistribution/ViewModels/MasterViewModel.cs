@@ -381,6 +381,7 @@ public sealed class MasterViewModel : ObservableObject
     {
         session.CommandFinished += OnCommandFinished;
         session.DeployStageFinished += OnDeployStageFinished;
+        session.DropUploadReceived += OnDropUploadReceived;
         UiDispatcher.Post(() =>
         {
             if (!Slaves.Contains(session))
@@ -397,6 +398,7 @@ public sealed class MasterViewModel : ObservableObject
     {
         session.CommandFinished -= OnCommandFinished;
         session.DeployStageFinished -= OnDeployStageFinished;
+        session.DropUploadReceived -= OnDropUploadReceived;
         UiDispatcher.Post(() =>
         {
             _pushedDefaultTargets.Remove(session.Id);
@@ -407,6 +409,24 @@ public sealed class MasterViewModel : ObservableObject
             OnPropertyChanged(nameof(SlaveCountText));
         });
     }
+
+    /// <summary>从站把文件拖到主站时，提示落点目录与接收结果。</summary>
+    private void OnDropUploadReceived(SlaveConnection session, string directory, bool accepted, string message)
+        => UiDispatcher.Post(() =>
+        {
+            if (accepted)
+            {
+                _log.Success($"[{session.Name}] {message}");
+                StatusMessage = string.IsNullOrEmpty(directory)
+                    ? $"来自 {session.Name} 的拖放内容：{message}"
+                    : $"来自 {session.Name} 的拖放内容已落到：{directory}";
+            }
+            else
+            {
+                _log.Warn($"[{session.Name}] 拖放内容未被接收：{message}");
+                StatusMessage = $"来自 {session.Name} 的拖放内容未被接收：{message}";
+            }
+        });
 
     /// <summary>分发阶段（结束进程/前置脚本/清空目录/后置脚本）的从站执行结果写入日志面板。</summary>
     private void OnDeployStageFinished(SlaveConnection session, string stageName, bool success, string output)

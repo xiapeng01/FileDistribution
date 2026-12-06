@@ -371,6 +371,63 @@ public static class FileSystemHelper
         }
     }
 
+    /// <summary>
+    /// 检查目录能否真正写入文件。
+    ///
+    /// 目录存在不等于可写（例如受保护的程序目录），因此这里实际落一个临时文件再删除。
+    /// 拖放落点必须先确认"接受落点"，否则文件会在传输中途才失败。
+    /// </summary>
+    /// <param name="directory">待检查的目录；不存在时按"不可用"处理。</param>
+    /// <param name="reason">不可用时的原因说明；可用时为空串。</param>
+    public static bool CanWriteInto(string? directory, out string reason)
+    {
+        reason = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            reason = "目录为空。";
+            return false;
+        }
+
+        string full;
+        try
+        {
+            full = Normalize(directory);
+        }
+        catch (Exception ex) when (IsPathError(ex))
+        {
+            reason = $"路径格式无效：{ex.Message}";
+            return false;
+        }
+
+        if (!Directory.Exists(full))
+        {
+            reason = $"目录不存在或不可访问：{full}";
+            return false;
+        }
+
+        var probe = Path.Combine(full, ".filedist_probe_" + Guid.NewGuid().ToString("N")[..8] + ".tmp");
+        try
+        {
+            using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                       1, FileOptions.WriteThrough))
+            {
+                stream.WriteByte(0);
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            reason = $"目录不可写：{ex.Message}";
+            return false;
+        }
+        finally
+        {
+            TryDeleteFile(probe);
+        }
+
+        return true;
+    }
+
     private static bool IsPathError(Exception ex) =>
         ex is UnauthorizedAccessException
             or DirectoryNotFoundException

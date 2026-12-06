@@ -638,7 +638,17 @@ public partial class RemoteDesktopWindow : Window
             return;
         }
 
-        await _viewModel.HandleDropAsync(paths);
+        // 记录落点位置：从站据此探测"画面上这个位置"对应的目录，文件落进去。
+        // 落点在画面之外时按默认落点处理（坐标传 -1）。
+        var dropX = -1.0;
+        var dropY = -1.0;
+        if (TryGetNormalizedPosition(e.GetPosition(ScreenImage), out var x, out var y))
+        {
+            dropX = x;
+            dropY = y;
+        }
+
+        await _viewModel.HandleDropAsync(paths, dropX, dropY);
     }
 
     private void OnScreenDragLeave(object sender, DragEventArgs e)

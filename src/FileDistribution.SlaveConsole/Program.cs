@@ -83,6 +83,54 @@ internal static class Program
         return string.Empty;
     }
 
+    /// <summary>
+    /// 取出命令行里待上传的文件/文件夹路径。
+    ///
+    /// 控制台从站没有窗口可供拖放，因此用"把文件拖到 exe 上启动"作为拖放入口：
+    /// 资源管理器会把被拖入的路径作为启动参数传进来。
+    /// </summary>
+    private static List<string> ReadDropPaths(string[] args)
+    {
+        var result = new List<string>();
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.IsNullOrWhiteSpace(arg))
+            {
+                continue;
+            }
+
+            if (arg.StartsWith("--", StringComparison.Ordinal))
+            {
+                // 带值的参数（--access-key <密钥>）要连同它的值一起跳过。
+                if (arg.Equals(AccessKeyArgument, StringComparison.OrdinalIgnoreCase))
+                {
+                    i++;
+                }
+
+                continue;
+            }
+
+            string full;
+            try
+            {
+                full = Path.GetFullPath(arg.Trim());
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (File.Exists(full) || Directory.Exists(full))
+            {
+                result.Add(full);
+            }
+        }
+
+        return result;
+    }
+
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -100,6 +148,17 @@ internal static class Program
 
         // --access-key <密钥>：主站设置了访问密钥时必须提供，否则连接会被拒绝。
         _accessKey = ReadAccessKeyArgument(args);
+
+        // 拖到 exe 上启动时，被拖入的路径会作为启动参数传进来：连上主站后上传给主站。
+        var dropPaths = ReadDropPaths(args);
+        if (dropPaths.Count > 0)
+        {
+            Write($"检测到拖入的 {dropPaths.Count} 个项目，连接主站后将上传：");
+            foreach (var path in dropPaths)
+            {
+                Write($"  {path}");
+            }
+        }
 
         // --admin：以管理员权限运行。脚本由本进程派生的 cmd.exe 执行，会继承本进程的访问令牌，
         // 因此从站提权后主站下发的脚本即拥有管理员权限。已是管理员时直接继续运行。
@@ -215,6 +274,20 @@ internal static class Program
                 beacon = selected;
             }
 
+            // 拖放入口：把文件/文件夹拖到 exe 上启动时，路径会作为参数传进来，
+            // 连上主站后立即把它们传过去。
+            if (dropPaths.Count > 0 && _activeAgent is { IsConnected: true } agent)
+            {
+                Write($"正在向主站传送拖入的 {dropPaths.Count} 个项目…");
+                var (accepted, message) = await agent
+                    .UploadDroppedFilesAsync(dropPaths, -1, -1)
+                    .ConfigureAwait(false);
+                Write(accepted ? $"拖放上传完成：{message}" : $"拖放上传未完成：{message}");
+
+                // 只传一次：重连时不重复上传同一批文件。
+                dropPaths.Clear();
+            }
+
             var reason = await WaitDisconnectedAsync().ConfigureAwait(false);
             Write($"连接已断开：{reason}");
 
@@ -259,10 +332,11 @@ internal static class Program
     /// <summary>交互模式启动时的用法提示。</summary>
     private static void WriteUsage()
     {
-        Console.WriteLine("用法：FileDistribution.SlaveConsole [--auto] [--admin]");
+        Console.WriteLine("用法：FileDistribution.SlaveConsole [--auto] [--admin] [文件或文件夹…]");
         Console.WriteLine("  --auto  静默启动：跳过全部人工输入，自动连接扫描到的第一个主站；");
         Console.WriteLine("          接收目录以主站下发的为准，主站未下发时使用程序目录下的 tmp。");
         Console.WriteLine("  --admin 以管理员权限启动（弹出 UAC）；主站下发的脚本随之以管理员权限执行。");
+        Console.WriteLine("  文件…  把文件或文件夹拖到本 exe 上启动即可，连接主站后自动上传。");
         Console.WriteLine();
     }
 

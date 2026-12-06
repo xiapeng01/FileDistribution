@@ -22,6 +22,12 @@ public partial class MainWindow : Window
         // 最小化时退到任务栏托盘：隐藏窗口并显示托盘图标。
         StateChanged += OnStateChanged;
         Closed += (_, _) => DisposeNotifyIcon();
+
+        // 整个窗口接受文件拖放：窗口级先处理，未被页内控件消费时落到从站页。
+        AllowDrop = true;
+        DragOver += OnWindowDragOver;
+        DragLeave += OnWindowDragLeave;
+        Drop += OnWindowDrop;
     }
 
     /// <summary>窗口图标：从程序集资源读取 PNG；资源缺失时保持默认（exe 内嵌图标），不影响启动。</summary>
@@ -42,6 +48,49 @@ public partial class MainWindow : Window
             // 资源不可用时使用 exe 内嵌图标。
         }
     }
+
+    private void OnWindowDragOver(object sender, DragEventArgs e)
+    {
+        var hasFiles = e.Data.GetDataPresent(DataFormats.FileDrop);
+        e.Effects = hasFiles && IsSlavePageVisible ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private void OnWindowDragLeave(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+    }
+
+    private async void OnWindowDrop(object sender, DragEventArgs e)
+    {
+        // 从站页自己处理拖放并标记 Handled，冒泡到这里说明页面没消费
+        // （例如拖到了头部栏或底部日志面板上）。
+        if (e.Handled)
+        {
+            return;
+        }
+
+        e.Handled = true;
+
+        if (!IsSlavePageVisible || !e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            return;
+        }
+
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0)
+        {
+            return;
+        }
+
+        if (DataContext is ViewModels.MainViewModel main)
+        {
+            await main.Slave.HandleDropAsync(paths);
+        }
+    }
+
+    /// <summary>当前是否显示从站页（主站模式下不接收拖放上传）。</summary>
+    private bool IsSlavePageVisible =>
+        DataContext is ViewModels.MainViewModel main && !main.IsSettingsVisible && main.CurrentPage is ViewModels.SlaveViewModel;
 
     private void OnStateChanged(object? sender, EventArgs e)
     {

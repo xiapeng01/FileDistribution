@@ -36,6 +36,7 @@ public sealed class SlaveViewModel : ObservableObject
     private bool _isAutoConnect = true;
     private string _statusText = "尚未开始扫描";
     private string _statusDetail = string.Empty;
+    private string _dropStatus = "尚未拖放任何内容。";
     private SlaveStage _stage = SlaveStage.Waiting;
     private double _progress;
     private string _detail = "未连接";
@@ -136,6 +137,18 @@ public sealed class SlaveViewModel : ObservableObject
     {
         get => _statusDetail;
         private set => SetProperty(ref _statusDetail, value);
+    }
+
+    /// <summary>
+    /// 拖放上传的最近一次结果。
+    ///
+    /// 单独一个属性，不复用 <see cref="StatusDetail"/>——那个字段同时承载扫描与连接状态，
+    /// 会被下一轮扫描覆盖，拖放结果就看不到了。
+    /// </summary>
+    public string DropStatus
+    {
+        get => _dropStatus;
+        private set => SetProperty(ref _dropStatus, value);
     }
 
     public Brush ConnectionBrush => IsConnected ? OkBrush : NeutralBrush;
@@ -311,6 +324,51 @@ public sealed class SlaveViewModel : ObservableObject
         StatusDetail = string.Empty;
         _log.Info("从站已停止。");
         await Task.CompletedTask.ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// 处理拖入本机窗口的文件/文件夹：上传给主站。
+    ///
+    /// 落点目录由主站侧决定：主站用它当前鼠标位置所在窗口打开的目录
+    /// （资源管理器当前目录，或该程序所在目录），探测不到时主站回退到自己的接收目录。
+    /// 因此这里不需要传落点坐标。
+    /// </summary>
+    public async Task HandleDropAsync(IEnumerable<string> paths)
+    {
+        var agent = _agent;
+        if (agent is null || !agent.IsConnected)
+        {
+            DropStatus = "尚未连接到主站，无法传送拖入的内容。";
+            return;
+        }
+
+        var items = paths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (items.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            DropStatus = $"正在向主站传送 {items.Count} 个项目…";
+
+            // 落点：主站按自身鼠标位置解析，坐标传 -1 表示"由主站自行决定"。
+            var (accepted, message) = await agent.UploadDroppedFilesAsync(items, -1, -1).ConfigureAwait(true);
+            DropStatus = message;
+            if (accepted)
+            {
+                _log.Success(message);
+            }
+            else
+            {
+                _log.Warn(message);
+            }
+        }
+        catch (Exception ex)
+        {
+            DropStatus = $"传送失败：{ex.Message}";
+            _log.Warn($"向主站传送拖入内容失败：{ex.Message}");
+        }
     }
 
     /// <summary>退出时同步停止扫描与连接。</summary>
@@ -834,6 +892,10 @@ public sealed class SlaveViewModel : ObservableObject
             UiDispatcher.Post(() => OnTargetDirectoryChangedByMaster(agent, path));
         agent.UpgradeReady += script =>
             UiDispatcher.Post(() => _ = OnUpgradeReadyAsync(script));
+        agent.DropUploadRejected += reason =>
+            UiDispatcher.Post(() => OnDropUploadRejected(reason));
+        agent.DropTargetResolved += directory =>
+            UiDispatcher.Post(() => OnDropTargetResolved(directory));
 
         try
         {
@@ -868,6 +930,19 @@ public sealed class SlaveViewModel : ObservableObject
         {
             IsConnecting = false;
         }
+    }
+
+    /// <summary>主站拒绝了本机的拖放上传：提示原因。</summary>
+    private void OnDropUploadRejected(string reason)
+    {
+        DropStatus = $"主站未接收拖入的内容：{reason}";
+        _log.Warn($"主站未接收拖入的内容：{reason}");
+    }
+
+    /// <summary>主站请求解析落点目录并已得到结果：记录落点位置。</summary>
+    private void OnDropTargetResolved(string directory)
+    {
+        _log.Info($"落点目录已解析：{directory}");
     }
 
     private void OnAgentStageChanged(SlaveAgent agent, SlaveStage stage, double percent, string? detail)

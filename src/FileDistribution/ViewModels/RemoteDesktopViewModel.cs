@@ -600,8 +600,12 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     /// <summary>
     /// 处理拖入的文件/文件夹：逐个传送到从站。
     /// 复用既有的单文件/文件夹传输通道，因此拖放传的是真实文件，不是屏幕上的模拟操作。
+    ///
+    /// dropX/dropY 是画面上的落点归一化坐标（-1 表示无有效落点）：
+    /// 从站据此探测落点位置上的窗口当前打开的目录，文件落进去；
+    /// 探测不到则回退到从站的接收目录。
     /// </summary>
-    public async Task HandleDropAsync(IEnumerable<string> paths)
+    public async Task HandleDropAsync(IEnumerable<string> paths, double dropX = -1, double dropY = -1)
     {
         if (_dropInProgress)
         {
@@ -619,6 +623,24 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         var succeeded = 0;
         var failed = 0;
 
+        // 先解析落点目录：解析成功时，本次所有条目都落到该目录。
+        var dropDirectory = string.Empty;
+        if (dropX >= 0 && dropY >= 0)
+        {
+            try
+            {
+                dropDirectory = await _server.ResolveDropDirectory(_slave, dropX, dropY).ConfigureAwait(true);
+                if (!string.IsNullOrEmpty(dropDirectory))
+                {
+                    StatusText = $"落点目录：{dropDirectory}";
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"解析拖放落点目录失败，将落到接收目录：{ex.Message}");
+            }
+        }
+
         try
         {
             foreach (var path in items)
@@ -632,7 +654,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
                 try
                 {
                     StatusText = $"正在传送 {name}…";
-                    var (ok, message) = await TransferAsync(path, name).ConfigureAwait(true);
+                    var (ok, message) = await TransferAsync(path, name, dropDirectory).ConfigureAwait(true);
                     if (ok)
                     {
                         succeeded++;
@@ -663,12 +685,15 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             : $"传送完成：成功 {succeeded} 个，失败 {failed} 个";
     }
 
-    /// <summary>把一个文件或文件夹传到从站。</summary>
-    private async Task<(bool Ok, string Message)> TransferAsync(string path, string name)
+    /// <summary>
+    /// 把一个文件或文件夹传到从站。
+    /// targetDirectory 非空时落到该目录（拖放落点目录），否则用从站的默认接收目录。
+    /// </summary>
+    private async Task<(bool Ok, string Message)> TransferAsync(string path, string name, string? targetDirectory)
     {
         if (Directory.Exists(path))
         {
-            return await _slave.SendFolderAsync(path, name, null, null, CancellationToken.None).ConfigureAwait(false);
+            return await _slave.SendFolderAsync(path, name, targetDirectory, null, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (!File.Exists(path))
@@ -679,7 +704,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         var info = new FileInfo(path);
         var sha = await ComputeSha256Async(path).ConfigureAwait(false);
 
-        var request = new SingleFileRequest(path, name, null, info.Length, sha);
+        var request = new SingleFileRequest(path, name, targetDirectory, info.Length, sha);
         return await _slave.SendSingleFileAsync(request, CancellationToken.None).ConfigureAwait(false);
     }
 

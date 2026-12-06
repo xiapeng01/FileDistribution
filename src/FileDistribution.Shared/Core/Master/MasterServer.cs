@@ -459,6 +459,32 @@ public sealed class MasterServer : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 请求从站解析拖放落点目录。
+    ///
+    /// 画面上的落点坐标（0..1）换算到从站桌面后，
+    /// 从站探测那个位置上的窗口当前打开的目录并回报；
+    /// 探测不到时返回空串，调用方回退到从站的默认接收目录。
+    /// </summary>
+    public async Task<string> ResolveDropDirectory(SlaveConnection session, double dropX, double dropY,
+        CancellationToken cancellationToken = default)
+    {
+        if (dropX < 0 || dropY < 0)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return await session.ResolveDropDirectoryAsync(dropX, dropY, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"解析拖放落点目录失败：{ex.Message}");
+            return string.Empty;
+        }
+    }
+
     /// <summary>把主站本机的剪贴板内容推给指定会话的从站。</summary>
     private async Task SendClipboardToSlaveAsync(ushort sessionId, byte[] payload, CancellationToken cancellationToken)
     {
@@ -664,6 +690,14 @@ public sealed class MasterServer : IAsyncDisposable
 
             connection = new SlaveConnection(channel, hello, remote, abortTransport);
 
+            // 从站→主站拖放：落点取主站当前鼠标位置所在的目录，
+            // 探测不到时由 SlaveConnection 回退到默认落点目录。
+            connection.DropDirectoryResolver = (_, _) =>
+            {
+                var resolved = RdDropTarget.ResolveAtCursor();
+                return resolved.Success ? resolved.Directory : string.Empty;
+            };
+
             SlaveConnection? duplicate = null;
             lock (_sync)
             {
@@ -745,6 +779,14 @@ public sealed class MasterServer : IAsyncDisposable
                         break;
                     case MessageTypes.UploadEnd:
                         await connection.HandleUploadEndAsync(frame.Value.Message).ConfigureAwait(false);
+                        break;
+                    case MessageTypes.ClipDropRequest:
+                        // 从站拖放上传请求：解析落点目录并应答。
+                        await connection.HandleClipDropRequestAsync(frame.Value.Message).ConfigureAwait(false);
+                        break;
+                    case MessageTypes.ClipDropResolve:
+                        // 从站对落点目录解析请求的应答。
+                        connection.HandleClipDropResolve(frame.Value.Message);
                         break;
                     case MessageTypes.Pong:
                         break;

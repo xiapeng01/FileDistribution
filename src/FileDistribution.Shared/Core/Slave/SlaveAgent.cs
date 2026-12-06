@@ -150,7 +150,24 @@ public sealed class SlaveAgent : IAsyncDisposable
     /// </summary>
     public event Action<int>? RemoteDesktopClipboardReceived;
 
+    /// <summary>
+    /// 拖放上传被主站拒绝时触发（参数为原因），用于界面提示。
+    /// </summary>
+    public event Action<string>? DropUploadRejected;
+
+    /// <summary>
+    /// 主站下发的拖放请求（主站把文件拖到从站画面上）。
+    /// 参数为落点目录解析结果：解析成功时 Directory 非空，文件应落到该目录。
+    /// </summary>
+    public event Action<string>? DropTargetResolved;
+
     private TaskCompletionSource<string?>? _scriptDecisionSource;
+
+    /// <summary>等待主站对拖放上传的应答（clipDropAccept）。</summary>
+    private TaskCompletionSource<Envelope>? _dropAcceptSource;
+
+    /// <summary>当前等待应答的拖放任务号，用于丢弃过期的应答。</summary>
+    private string? _pendingDropJobId;
 
     public Task ConnectAsync(MasterBeacon beacon, string clientName, string targetDirectory,
         CancellationToken cancellationToken = default)
@@ -418,6 +435,16 @@ public sealed class SlaveAgent : IAsyncDisposable
             case MessageTypes.FsPull:
                 // 上传可能持续很久，放到后台任务，避免阻塞接收循环（心跳/其他指令仍可处理）。
                 _ = Task.Run(() => HandleFsPullAsync(message, cancellationToken));
+                return true;
+
+            case MessageTypes.ClipDropAccept:
+                // 主站对拖放上传的应答：接受则继续发送内容，拒绝则结束。
+                HandleClipDropAccept(message);
+                return true;
+
+            case MessageTypes.ClipDropResolve:
+                // 主站请求解析拖放落点目录（画面坐标 → 本机目录）。
+                await HandleClipDropResolveAsync(message).ConfigureAwait(false);
                 return true;
 
             case MessageTypes.SetTarget:
@@ -1778,6 +1805,229 @@ public sealed class SlaveAgent : IAsyncDisposable
             FileSystemHelper.TryDeleteFile(tempZip);
             _pullGate.Release();
         }
+    }
+
+    /// <summary>
+    /// 把用户拖入本机的文件/文件夹上传给主站。
+    ///
+    /// 流程：从站先发 clipDropReq（带条目清单与落点坐标），
+    /// 主站解析自己的落点目录后回 clipDropAcc 表示接受，
+    /// 从站再把内容打包成 zip 并用既有的 UploadBegin/Chunk/End 通道发过去。
+    ///
+    /// 返回结果说明：Accepted 表示主站是否接受，Message 是给用户看的原因。
+    /// </summary>
+    public async Task<(bool Accepted, string Message)> UploadDroppedFilesAsync(
+        IEnumerable<string> paths, double dropX, double dropY, CancellationToken cancellationToken = default)
+    {
+        if (!IsConnected || _channel is null)
+        {
+            return (false, "尚未连接到主站，无法传送。");
+        }
+
+        var items = RdDropTransfer.BuildItems(paths, out var skipped);
+        if (items.Count == 0)
+        {
+            return (false, skipped.Count > 0 ? "没有可传送的内容：" + string.Join("；", skipped) : "没有可传送的内容。");
+        }
+
+        var jobId = Guid.NewGuid().ToString("N");
+
+        // 等待主站应答：主站会回 clipDropAcc，说明它愿不愿意收、以及落在哪里。
+        var acceptSource = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _dropAcceptSource, acceptSource);
+        _pendingDropJobId = jobId;
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipDropRequest,
+                JobId = jobId,
+                DropItems = items,
+                DropX = dropX,
+                DropY = dropY,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }).ConfigureAwait(false);
+
+            var accept = await acceptSource.Task
+                .WaitAsync(TimeSpan.FromMinutes(2), cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!accept.Accepted)
+            {
+                var reason = string.IsNullOrWhiteSpace(accept.Message) ? "主站拒绝接收。" : accept.Message!;
+                DropUploadRejected?.Invoke(reason);
+                return (false, reason);
+            }
+
+            // 主站已准备好接收，按整批打包方式发送内容。
+            await SendDroppedContentAsync(jobId, items, accept.TargetPath, cancellationToken).ConfigureAwait(false);
+            return (true, accept.Message ?? $"已传送到主站：{accept.TargetPath}");
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "传送已取消。");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"向主站传送拖放内容失败：{ex.Message}");
+            return (false, ex.Message);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _dropAcceptSource, null, acceptSource);
+            _pendingDropJobId = null;
+        }
+    }
+
+    /// <summary>把拖放的条目打包成 zip 并通过既有上传通道发给主站。</summary>
+    private async Task SendDroppedContentAsync(string jobId, IReadOnlyList<BatchItem> items,
+        string? targetDirectory, CancellationToken cancellationToken)
+    {
+        await _pullGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+
+        string? tempZip = null;
+        try
+        {
+            tempZip = await RdDropTransfer.PackAsync(items, jobId, cancellationToken).ConfigureAwait(false);
+
+            var info = new FileInfo(tempZip);
+            var sha256 = await ComputeSha256Async(tempZip, cancellationToken).ConfigureAwait(false);
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.UploadBegin,
+                JobId = jobId,
+                FileName = "拖放内容",
+                TotalBytes = info.Length,
+                Sha256 = sha256,
+                DirectoryTransfer = true,
+                BatchTransfer = true,
+                TargetPath = targetDirectory,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }).ConfigureAwait(false);
+
+            _log.Info($"正在向主站发送拖放内容（{items.Count} 项）");
+
+            var buffer = new byte[128 * 1024];
+            await using (var stream = new FileStream(tempZip, FileMode.Open, FileAccess.Read, FileShare.Read,
+                             128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                int read;
+                while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    await SendAsync(new Envelope
+                    {
+                        Type = MessageTypes.UploadChunk,
+                        JobId = jobId
+                    }, buffer.AsMemory(0, read)).ConfigureAwait(false);
+                }
+            }
+
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.UploadEnd,
+                JobId = jobId,
+                TotalBytes = info.Length,
+                Success = true
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await SendUploadEndAsync(jobId, false, "传送已取消。").ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"向主站发送拖放内容失败：{ex.Message}");
+            await SendUploadEndAsync(jobId, false, ex.Message).ConfigureAwait(false);
+        }
+        finally
+        {
+            FileSystemHelper.TryDeleteFile(tempZip);
+            _pullGate.Release();
+        }
+    }
+
+    /// <summary>处理主站对拖放上传的应答。</summary>
+    private void HandleClipDropAccept(Envelope message)
+    {
+        var source = Volatile.Read(ref _dropAcceptSource);
+        if (source is null)
+        {
+            return;
+        }
+
+        // JobId 对不上时直接忽略，避免上一次任务的应答串到本次。
+        if (!string.IsNullOrEmpty(_pendingDropJobId) &&
+            !string.Equals(message.JobId, _pendingDropJobId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        source.TrySetResult(message);
+    }
+
+    /// <summary>
+    /// 处理主站的落点目录解析请求：主站把画面上的归一化坐标发过来，
+    /// 从站换算成本机桌面坐标，探测那个位置上的窗口当前打开的目录并回报。
+    /// </summary>
+    private async Task HandleClipDropResolveAsync(Envelope message)
+    {
+        var jobId = message.JobId ?? string.Empty;
+        var directory = ResolveDropDirectory(message.DropX, message.DropY);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipDropResolve,
+                JobId = jobId,
+                TargetPath = directory,
+                Success = !string.IsNullOrEmpty(directory),
+                Message = string.IsNullOrEmpty(directory)
+                    ? "未能识别落点所在目录，将使用默认接收目录。"
+                    : directory
+            }).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 连接已断开，主站会回退到默认落点。
+        }
+    }
+
+    /// <summary>
+    /// 解析主站拖放落点对应的目录：主站画面上的落点坐标换算到本机桌面，
+    /// 再探测那个位置上的窗口当前打开的目录。探测不到时返回空串，由调用方回退默认目录。
+    /// </summary>
+    public string ResolveDropDirectory(double dropX, double dropY)
+    {
+        var (x, y) = RdDropTransfer.ToAbsolute(dropX, dropY);
+        var resolved = RdDropTarget.Resolve(x, y);
+        if (resolved.Success)
+        {
+            // 落点必须真能接收文件：探测到的目录可能是受保护的程序目录，
+            // 这种目录探测得到但写不进去，回退到接收目录比传一半失败要好。
+            if (!FileSystemHelper.CanWriteInto(resolved.Directory, out _))
+            {
+                _log.Warn($"落点目录不可写，改用接收目录：{resolved.Directory}");
+                return string.Empty;
+            }
+
+            // 与接收时的目录校验保持一致：这里放行的目录，后面才不会被拒，
+            // 否则会传到一半才失败，用户看到的还是"不允许替换系统目录"这种费解的提示。
+            var invalid = DirectoryInstaller.ValidateTargetDirectory(resolved.Directory);
+            if (invalid is not null)
+            {
+                _log.Warn($"落点目录不可用于接收文件，改用接收目录：{resolved.Directory}（{invalid}）");
+                return string.Empty;
+            }
+
+            DropTargetResolved?.Invoke(resolved.Directory);
+            return resolved.Directory;
+        }
+
+        return string.Empty;
     }
 
     /// <summary>回报一次失败的发送结果；连接已断开时静默忽略，避免后台任务抛出未观察异常。</summary>

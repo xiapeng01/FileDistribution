@@ -90,6 +90,23 @@ public static class MessageTypes
 
     /// <summary>剪贴板同步开关（主站 → 从站，走现有 TCP 可靠连接）。</summary>
     public const string ClipboardSyncMode = "clipSyncMode";
+
+    /// <summary>
+    /// 从站向主站请求上传拖放的文件（从站 → 主站，走现有 TCP 可靠连接）。
+    ///
+    /// 与 fsPull 的区别：fsPull 是"主站点名要某个路径"，
+    /// 本消息是"从站把用户拖进来的东西交给主站"，主站收到后回 clipDropAccept。
+    /// </summary>
+    public const string ClipDropRequest = "clipDropReq";
+
+    /// <summary>主站接受从站拖放上传的应答（主站 → 从站）。</summary>
+    public const string ClipDropAccept = "clipDropAcc";
+
+    /// <summary>
+    /// 主站请求从站解析拖放落点目录（主站 → 从站）。
+    /// 负载是画面上的归一化坐标，从站据此探测自己屏幕上该位置对应的目录。
+    /// </summary>
+    public const string ClipDropResolve = "clipDropRes";
 }
 
 /// <summary>所有消息共用的信封结构，二进制负载由帧协议单独携带。</summary>
@@ -203,6 +220,30 @@ public sealed class Envelope
     /// 混用会让协议含义变得含糊。
     /// </summary>
     public bool RdClipboardSync { get; set; }
+
+    /// <summary>
+    /// 拖放传输的条目列表（双向拖放共用）。
+    /// 每个条目标明本机完整路径与名称，接收方据此决定落到哪里。
+    /// </summary>
+    public List<BatchItem>? DropItems { get; set; }
+
+    /// <summary>
+    /// 拖放落点在该机器桌面上的归一化坐标（0..1，相对虚拟桌面）。
+    ///
+    /// 主站 → 从站时，主站把自己画面上的落点位置传过来，
+    /// 从站据此探测"那个位置上的窗口"当前打开的目录，把文件放进去；
+    /// 探测不到则回退到默认接收目录。
+    /// </summary>
+    public double DropX { get; set; }
+
+    /// <summary>拖放落点的归一化 Y 坐标（0..1，相对虚拟桌面）。</summary>
+    public double DropY { get; set; }
+
+    /// <summary>
+    /// 拖放传输的应答（主站 → 从站，走 clipDropAccept）：
+    /// 复用 <see cref="Accepted"/> 表示主站是否愿意接收，
+    /// <see cref="Success"/> 表示传输是否成功，失败原因放在 <see cref="Message"/> 里。
+    /// </summary>
 
     /// <summary>transferring / verifying / extracting</summary>
     public string? Stage { get; set; }

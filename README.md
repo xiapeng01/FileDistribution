@@ -129,8 +129,8 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 
 自定义 TCP 帧：`[4 字节头长度][4 字节负载长度][UTF-8 JSON 头][二进制负载]`（小端序）。
 
-- 从站 → 主站：`hello`（握手，含 `clientType`：`gui` / `console`，以及可选的 `accessKey` 访问密钥）、`status`（阶段与进度）、`result`（最终结果）、`notice`（接收目录状态）、`targetAck`（目录设置确认）、`pong`
-- 主站 → 从站：`helloAck`、`deployBegin`、`deployChunk`、`deployEnd`、`setTarget`（下发接收目录）、`clearTarget`（登记清空目标目录，从站接收完成并校验通过后执行）、`ping`、`kick`
+- 从站 → 主站：`hello`（握手，含 `clientType`：`gui` / `console`，以及可选的 `accessKey` 访问密钥）、`status`（阶段与进度）、`result`（最终结果）、`notice`（接收目录状态）、`targetAck`（目录设置确认）、`pong`、`uploadBegin` / `uploadChunk` / `uploadEnd`（从站把拖放内容上传给主站）、`clipDropReq`（从站请求主站确认落点目录）
+- 主站 → 从站：`helloAck`、`deployBegin`、`deployChunk`、`deployEnd`、`setTarget`（下发接收目录）、`clearTarget`（登记清空目标目录，从站接收完成并校验通过后执行）、`ping`、`kick`、`clipDropAcc`（主站答复落点目录）、`clipDropRes`（主站请求从站解析落点目录）
 - 发现：UDP 广播 `FILEDIST_DISCOVER_V1`，主站单播回复 `{ masterId, name, port, machineName, version, slaveCount, quicPort, quicThumbprint, hosts }`。`hosts` 为主站自身 IPv4 地址列表，避免虚拟网卡/NAT 改写 UDP 源地址后从站连错地址。
 
 远程桌面使用**两条独立通道**：
@@ -163,6 +163,23 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 - **文件夹会打包成 zip 传输**，在接收端解压还原（解压时校验条目路径，拒绝越界写入目标目录之外）。
 - 落地文件放在程序目录下的 `tmp\clipboard`，只保留最近 3 份，其余自动清理。
 
+### 双向文件拖放
+
+主站与从站之间可以**双向拖放文件与文件夹**，走的是现有的 TCP 可靠连接，传的是真实文件内容（不是屏幕上的模拟拖拽）。
+
+| 方向 | 入口 | 落点目录 |
+| --- | --- | --- |
+| 主站 → 从站 | 把文件拖到**远程桌面画面**上 | 画面落点位置对应的窗口当前打开的目录（资源管理器当前目录，或该程序所在目录） |
+| 从站 → 主站 | 把文件拖到**从站窗口**任意位置 | 主站当前鼠标位置所在窗口打开的目录 |
+
+几点实现说明：
+
+- **落点目录必须在接收方那台机器上探测**。主站→从站时，落点坐标先按从站虚拟桌面尺寸换算成从站的绝对坐标，再在从站上找那个位置的窗口；从站→主站时反过来，由主站探测自己屏幕上鼠标所在的窗口。探测用 Win32 的 `WindowFromPoint` / `GetWindowThreadProcessId` 与 Shell COM（读资源管理器当前打开的目录），**不依赖 WPF**，因此控制台形态的从站同样可用。
+- **落点不可用就回退，不阻断传输**。探测不到、或目录建不出/不可写时，改用接收方的默认接收目录，并在主站界面与日志中说明原因。目录"存在"不等于"能写"（受保护的程序目录就是典型例子），因此会实际落一个临时文件再删除来确认可写性——否则要等到传输中途解压失败才报错。
+- **主站会先落点校验再答复**。从站把拖入的内容交给主站时，主站先解析落点目录、确认它能接收文件，然后才回 `clipDropAccept` 告知"接受，落在哪"；主站界面随即提示落点目录，落盘结束后再回报一次最终结果。
+- **复用既有传输通道**。拖放内容统一打成 zip，走既有的 `UploadBegin` / `UploadChunk` / `UploadEnd` 与 `PullReceiveContext`，文件夹与文件混传时也打成整批，接收端解压到目标目录根下（各条目名称已写在包内）。为此只新增了三个用于落点协商的消息：`clipDropReq`、`clipDropAcc`、`clipDropRes`。
+- **控制台从站的拖放入口**：控制台程序没有窗口可供拖放，因此用"把文件拖到 exe 上启动"——资源管理器会把被拖入的路径作为启动参数传进来，连上主站后自动上传。
+
 ### 屏蔽本机键盘
 
 远程桌面窗口工具栏有 **「屏蔽本机键盘」** 开关（默认开启）。开启后：
@@ -193,7 +210,7 @@ src/FileDistribution.Shared/          GUI 与控制台共用的核心类库（�
   Core/Deployment                     目录打包、解压与强制替换、脚本执行
   Core/Master                         主站 TCP/QUIC 服务、从站会话
   Core/Slave                          从站连接与接收处理
-  Core/Remote                         远程桌面：UDP 帧格式、画质档位、桌面采集、输入注入、剪贴板同步
+  Core/Remote                         远程桌面：UDP 帧格式、画质档位、桌面采集、输入注入、剪贴板同步、拖放落点探测
   Services/                           配置持久化、日志
 src/FileDistribution/                 WPF 应用（主站/从站图形界面）
   Core/Input                          系统级低级键盘钩子（屏蔽本机键盘）

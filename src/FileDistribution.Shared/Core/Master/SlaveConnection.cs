@@ -57,6 +57,19 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     private readonly List<(string Id, TaskCompletionSource<Envelope>? Source)> _cmdWaiters = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<DirectoryListing>> _listingSources = new(StringComparer.Ordinal);
     private PullReceiveContext? _pullContext;
+
+    /// <summary>
+    /// 落点目录解析结果回调：主站收到从站的拖放请求时，
+    /// 用它把"从站拖到了主站画面的哪个位置"换算成主站上的目录。
+    /// 返回空串表示探测不到，主站回退到默认落点目录。
+    /// </summary>
+    public Func<double, double, string>? DropDirectoryResolver { get; set; }
+
+    /// <summary>探测到的落点目录不可用时的原因（用于提示用户已回退到默认目录）。</summary>
+    private string? _dropTargetProbeError;
+
+    /// <summary>等待从站对落点目录解析请求的应答。</summary>
+    private TaskCompletionSource<Envelope>? _dropResolveSource;
     private SlaveStage _stage = SlaveStage.Waiting;
     private double _progress;
     private string _detail = "已连接，等待主站指令";
@@ -1284,6 +1297,218 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// 处理从站发来的拖放上传请求。
+    ///
+    /// 步骤：
+    /// 1. 用落点坐标解析出主站上对应的目录（从站把文件拖到了主站画面的某个位置）；
+    /// 2. 探测不到就回退到默认落点目录；
+    /// 3. 建立接收上下文，回 clipDropAcc 告诉从站"接受，落在哪"；
+    /// 4. 从站随后用既有的 UploadBegin/Chunk/End 把内容发过来。
+    /// </summary>
+    internal async Task HandleClipDropRequestAsync(Envelope message)
+    {
+        var jobId = message.JobId ?? string.Empty;
+        if (string.IsNullOrEmpty(jobId))
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipDropAccept,
+                Accepted = false,
+                Message = "拖放请求缺少任务号。"
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (message.DropItems is not { Count: > 0 })
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipDropAccept,
+                JobId = jobId,
+                Accepted = false,
+                Message = "拖放内容为空。"
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        // 解析落点目录：优先用主站画面上的落点位置，探测不到则用默认落点。
+        var directory = string.Empty;
+        var resolver = DropDirectoryResolver;
+        if (resolver is not null)
+        {
+            try
+            {
+                directory = resolver(message.DropX, message.DropY) ?? string.Empty;
+            }
+            catch
+            {
+                // 探测失败按"探测不到"处理。
+            }
+        }
+
+        // 目录存在不等于可写（受保护的程序目录等）：落点必须确认能接受文件，
+        // 否则要等到传输中途解压失败才报错，用户这边却毫无提示。
+        // 探测到的落点不可用时回退默认目录，而不是直接拒绝这次拖放。
+        if (!string.IsNullOrEmpty(directory))
+        {
+            try
+            {
+                Directory.CreateDirectory(directory);
+            }
+            catch (Exception ex)
+            {
+                _dropTargetProbeError = ex.Message;
+                directory = string.Empty;
+            }
+
+            if (!string.IsNullOrEmpty(directory) &&
+                !FileSystemHelper.CanWriteInto(directory, out var probeError))
+            {
+                _dropTargetProbeError = probeError;
+                directory = string.Empty;
+            }
+        }
+
+        if (string.IsNullOrEmpty(directory))
+        {
+            directory = DefaultDropDirectory();
+            try
+            {
+                Directory.CreateDirectory(directory);
+            }
+            catch (Exception ex)
+            {
+                var reason = $"落点目录不可用：{ex.Message}";
+                DropUploadReceived?.Invoke(this, directory, false, reason);
+                await SendAsync(new Envelope
+                {
+                    Type = MessageTypes.ClipDropAccept,
+                    JobId = jobId,
+                    Accepted = false,
+                    Message = reason
+                }).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        if (!FileSystemHelper.CanWriteInto(directory, out var writeError))
+        {
+            var reason = $"落点目录无法接收文件：{writeError}";
+            DropUploadReceived?.Invoke(this, directory, false, reason);
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipDropAccept,
+                JobId = jobId,
+                Accepted = false,
+                Message = reason
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        // 建立接收上下文，等从站把内容发过来。
+        var context = new PullReceiveContext(jobId, directory, isDirectory: true, progress: null, isBatch: true);
+        if (Interlocked.CompareExchange(ref _pullContext, context, null) is not null)
+        {
+            DropUploadReceived?.Invoke(this, directory, false, "已有下载任务正在执行，请稍后再试。");
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipDropAccept,
+                JobId = jobId,
+                Accepted = false,
+                Message = "已有下载任务正在执行，请稍后再试。"
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        // 先通知再应答：通知晚于应答时，从站可能已经带着"被拒绝"的结论返回了。
+        var acceptMessage = $"接收拖放内容，保存到：{directory}";
+        if (!string.IsNullOrEmpty(_dropTargetProbeError))
+        {
+            acceptMessage += $"（原落点目录不可用，已改用默认接收目录：{_dropTargetProbeError}）";
+            _dropTargetProbeError = null;
+        }
+
+        DropUploadReceived?.Invoke(this, directory, true, acceptMessage);
+
+        await SendAsync(new Envelope
+        {
+            Type = MessageTypes.ClipDropAccept,
+            JobId = jobId,
+            Accepted = true,
+            TargetPath = directory,
+            Message = acceptMessage
+        }).ConfigureAwait(false);
+
+        // 落盘结束后再回报一次结果：拖放是"先接受、后落盘"，
+        // 用户需要知道文件最终有没有真的写进去。
+        _ = Task.Run(async () =>
+        {
+            var result = await context.Result.Task.ConfigureAwait(false);
+            DropUploadReceived?.Invoke(this, directory, result.Ok, result.Message);
+        });
+    }
+
+    /// <summary>
+    /// 默认落点目录：主站程序目录下的 received 文件夹。
+    /// </summary>
+    private string DefaultDropDirectory()
+    {
+        try
+        {
+            return Path.Combine(AppContext.BaseDirectory, "received");
+        }
+        catch
+        {
+            return Path.Combine(Path.GetTempPath(), "received");
+        }
+    }
+
+    /// <summary>
+    /// 请求从站解析拖放落点目录：画面上的归一化坐标 → 从站上该位置的目录。
+    /// 从站探测不到时返回空串，调用方回退到默认接收目录。
+    /// </summary>
+    public async Task<string> ResolveDropDirectoryAsync(double dropX, double dropY,
+        CancellationToken cancellationToken = default)
+    {
+        var jobId = Guid.NewGuid().ToString("N");
+        var source = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _dropResolveSource, source);
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.ClipDropResolve,
+                JobId = jobId,
+                DropX = dropX,
+                DropY = dropY,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, linked.Token).ConfigureAwait(false);
+
+            var reply = await source.Task.WaitAsync(TimeSpan.FromSeconds(10), linked.Token).ConfigureAwait(false);
+            return reply.Success ? reply.TargetPath ?? string.Empty : string.Empty;
+        }
+        catch
+        {
+            // 超时或连接断开：按"探测不到"处理，调用方回退默认目录。
+            return string.Empty;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _dropResolveSource, null, source);
+        }
+    }
+
+    /// <summary>处理从站对落点目录解析请求的应答。</summary>
+    internal void HandleClipDropResolve(Envelope message)
+    {
+        var source = Volatile.Read(ref _dropResolveSource);
+        source?.TrySetResult(message);
+    }
+
     /// <summary>主站下发接收目录，并等待从站确认。</summary>
     public async Task<(bool Ok, string Message)> SetTargetAsync(string path,
         CancellationToken cancellationToken = default)
@@ -1341,6 +1566,12 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
 
     /// <summary>分发阶段（结束进程/前置脚本/清空目录/后置脚本）结果回报（参数：从站、阶段名、是否成功、输出）。</summary>
     public event Action<SlaveConnection, string, bool, string>? DeployStageFinished;
+
+    /// <summary>
+    /// 收到从站拖来的内容时触发（参数：从站、落点目录、是否接受、说明）。
+    /// 主站界面据此提示用户"文件拖到了哪里"。
+    /// </summary>
+    public event Action<SlaveConnection, string, bool, string>? DropUploadReceived;
 
     /// <summary>
     /// 下发一条 CMD 脚本到该从站，一发即忘：不等待执行结果，结果经 CommandFinished 事件回报。
