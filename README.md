@@ -49,7 +49,7 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 1. 在作为主站的机器上打开程序 → 右上角「设置」→ 运行角色选择「主站」→ 选择「分发源目录」，可填写「默认从站目录」（只校验格式，不要求本机存在）→ 保存并应用。
 2. 在作为从站的机器上打开程序 → 「设置」→ 运行角色选择「从站」→ 选择「接收目标目录」，如需跨网段可在「附加扫描地址」填写主站 IP 或 IP:端口 → 保存并应用。
 3. 从站会自动扫描并连接主站；主站「在线从站」列表出现该机器后，点击「打包并分发到所有从站」。
-4. 主站列表中可查看每个从站的接收目录、阶段与进度；每个从站可点「分发」**单独分发到该从站**，失败的从站可点「重试」，目录不可用的可点「设置目录」远程修改，或点「剔除」断开并从列表移除。**「分发」「重试」「打包并分发到所有从站」每次都会重新打包源目录**，不复用旧包。
+4. 主站列表中可查看每个从站的接收目录、阶段与进度；每台从站右侧只保留「升级」「远程桌面」「文件传输」「分发」等常用按钮，**「重试」只在最近一次任务失败时出现**；**右键从站卡片**可以「设置目录」「改名」「剔除」（断开并从列表移除）。**「分发」「重试」「打包并分发到所有从站」每次都会重新打包源目录**，不复用旧包。
 
 > 设置页会按角色只显示相关参数：主站显示 TCP 端口、分发源目录、默认从站目录；从站显示扫描间隔、接收目标目录、附加扫描地址。从站不会校验源目录，主站不会校验默认从站目录是否存在。
 
@@ -114,6 +114,7 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 - 主站分发包缓存：`%AppData%\FileDistribution\packages\`（保留最近 3 个）。**每次分发都会重新打包源目录**，不会复用旧包，因此源目录内容一变，分发出去的就是最新快照。
 - 客户端临时文件（GUI 与控制台从站）：**可执行文件所在目录的 `tmp\`**（收包压缩包、待执行脚本 .bat 等），用完即删，启动时自动清理超过 24 小时的残留
 - 替换暂存/备份目录：目标目录同级的 `.filedist_staging_*` / `.filedist_backup_*`，成功后自动清理（含只读属性重置）；若旧目录删不掉，会把备份路径提示给用户
+- 从站设备名称：`%AppData%\FileDistribution\slave-name.json`（只在主站指定过名称时生成）。放在程序目录之外，因此从站升级替换程序目录时不会丢失
 
 ## 目录替换策略
 
@@ -129,8 +130,8 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 
 自定义 TCP 帧：`[4 字节头长度][4 字节负载长度][UTF-8 JSON 头][二进制负载]`（小端序）。
 
-- 从站 → 主站：`hello`（握手，含 `clientType`：`gui` / `console`，以及可选的 `accessKey` 访问密钥）、`status`（阶段与进度）、`result`（最终结果）、`notice`（接收目录状态）、`targetAck`（目录设置确认）、`pong`、`uploadBegin` / `uploadChunk` / `uploadEnd`（从站把拖放内容上传给主站）、`clipDropReq`（从站请求主站确认落点目录）
-- 主站 → 从站：`helloAck`、`deployBegin`、`deployChunk`、`deployEnd`、`setTarget`（下发接收目录）、`clearTarget`（登记清空目标目录，从站接收完成并校验通过后执行）、`ping`、`kick`、`clipDropAcc`（主站答复落点目录）、`clipDropRes`（主站请求从站解析落点目录）
+- 从站 → 主站：`hello`（握手，含 `clientType`：`gui` / `console`，可选的 `accessKey` 访问密钥，以及从站保存的设备名 `slaveName`）、`status`（阶段与进度）、`result`（最终结果）、`notice`（接收目录状态）、`targetAck`（目录设置确认）、`pong`、`uploadBegin` / `uploadChunk` / `uploadEnd`（从站把拖放内容上传给主站）、`clipDropReq`（从站请求主站确认落点目录）、`nameAck`（从站确认主站指定的名称）
+- 主站 → 从站：`helloAck`、`deployBegin`、`deployChunk`、`deployEnd`、`setTarget`（下发接收目录）、`clearTarget`（登记清空目标目录，从站接收完成并校验通过后执行）、`ping`、`kick`、`clipDropAcc`（主站答复落点目录）、`clipDropRes`（主站请求从站解析落点目录）、`setName`（主站为从站指定名称）
 - 发现：UDP 广播 `FILEDIST_DISCOVER_V1`，主站单播回复 `{ masterId, name, port, machineName, version, slaveCount, quicPort, quicThumbprint, hosts }`。`hosts` 为主站自身 IPv4 地址列表，避免虚拟网卡/NAT 改写 UDP 源地址后从站连错地址。
 
 远程桌面使用**两条独立通道**：
@@ -179,6 +180,18 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 - **主站会先落点校验再答复**。从站把拖入的内容交给主站时，主站先解析落点目录、确认它能接收文件，然后才回 `clipDropAccept` 告知"接受，落在哪"；主站界面随即提示落点目录，落盘结束后再回报一次最终结果。
 - **复用既有传输通道**。拖放内容统一打成 zip，走既有的 `UploadBegin` / `UploadChunk` / `UploadEnd` 与 `PullReceiveContext`，文件夹与文件混传时也打成整批，接收端解压到目标目录根下（各条目名称已写在包内）。为此只新增了三个用于落点协商的消息：`clipDropReq`、`clipDropAcc`、`clipDropRes`。
 - **控制台从站的拖放入口**：控制台程序没有窗口可供拖放，因此用"把文件拖到 exe 上启动"——资源管理器会把被拖入的路径作为启动参数传进来，连上主站后自动上传。
+
+### 从站设备名称
+
+每个从站有一个**设备名称**，用来在主站的从站列表里区分机器（例如"仓库一号""分拣台-02"）。
+
+- **只有主站能改**。在主站的从站列表里**右键**该从站、选「改名」即可；改完由从站保存；从站本机没有修改入口，界面上只读显示当前名称。
+- **从站负责保存**。名称写入 `%AppData%\FileDistribution\slave-name.json`，刻意放在**程序目录之外**——从站升级时整个程序目录会被新版本文件覆盖，放在里面的名称就会丢。
+- **升级不丢**。升级只替换程序目录里的文件，名称文件在 `%AppData%` 里不受影响；升级后从站重新上线时把名称随握手上报，主站照旧显示。
+- **连接后自动显示**。从站握手时带上自己保存的名称，主站优先显示设备名，没命名过则显示从站自己的客户端名；指定了名称时旁边还会附上机器名，便于对号入座。
+- **名称校验**：不能为空、不超过 64 个字符、不含换行/制表符等控制字符；首尾空格自动去掉。主站与从站两侧都会校验，主站侧拦下的非法名称不会下发到从站。
+
+> 与「站点名称」（设置页里的客户端名）是两回事：站点名称由从站自己填、用于握手；设备名称由主站指定、用于在主站列表里认机器。
 
 ### 屏蔽本机键盘
 

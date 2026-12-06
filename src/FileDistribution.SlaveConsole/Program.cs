@@ -858,6 +858,8 @@ internal static class Program
             Write(success ? $"分发完成：{message}" : $"分发失败：{message}");
         agent.TargetDirectoryChanged += path =>
             Write($"主站已将接收目录设置为：{path}");
+        agent.SlaveNameChanged += name =>
+            Write($"主站已为本机指定名称：{name}");
         agent.UpgradeReady += newExe =>
         {
             Write($"升级完成，即将退出旧进程以切换到新版本：{newExe}");
@@ -897,6 +899,9 @@ internal static class Program
         }
 
         Write($"已连接主站：{agent.MasterName}（{agent.MasterHost}:{agent.MasterPort}），等待分发…");
+        Write(string.IsNullOrWhiteSpace(agent.SlaveName)
+            ? "本机名称：尚未被主站命名（可在主站侧指定）"
+            : $"本机名称：{agent.SlaveName}（由主站指定）");
         SaveUpgradeResume(beacon, targetDirectory);
 
         // 未指定接收目录时，先给主站下发默认目录留出时间；主站也没有默认目录则回退到本地 tmp 临时目录。

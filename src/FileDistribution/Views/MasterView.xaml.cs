@@ -3,12 +3,22 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
+using FileDistribution.Core.Master;
 using FileDistribution.ViewModels;
 
 namespace FileDistribution.Views;
 
 public partial class MasterView : UserControl
 {
+    /// <summary>右键菜单项的标记：设置接收目录。</summary>
+    private const string MenuTagSetTarget = "setTarget";
+
+    /// <summary>右键菜单项的标记：修改从站名称。</summary>
+    private const string MenuTagRename = "rename";
+
+    /// <summary>右键菜单项的标记：把从站剔除出列表。</summary>
+    private const string MenuTagKick = "kick";
+
     public MasterView()
     {
         InitializeComponent();
@@ -56,6 +66,41 @@ public partial class MasterView : UserControl
         e.Handled = true;
         box.GetBindingExpression(TextBox.TextProperty)?.UpdateSource();
         box.MoveFocus(new TraversalRequest(FocusNavigationDirection.Next));
+    }
+
+    /// <summary>从站卡片弹出右键菜单时，给菜单项装上命令与命令参数。</summary>
+    private void OnSlaveContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        // 事件可能来自菜单本身，也可能来自被右击的卡片，两种都取到菜单。
+        var menu = sender as ContextMenu ?? (sender as FrameworkElement)?.ContextMenu;
+        if (menu is null || DataContext is not MasterViewModel viewModel)
+        {
+            return;
+        }
+
+        // 目标从站：右键时 ContextMenuService 会先把 PlacementTarget 设为被右击的卡片；
+        // 万一没设上，回退用菜单自己的 DataContext（卡片上的 ContextMenu 会继承它）。
+        var slave = (menu.PlacementTarget as FrameworkElement)?.DataContext as SlaveConnection
+                    ?? menu.DataContext as SlaveConnection;
+        if (slave is null)
+        {
+            return;
+        }
+
+        // 弹出菜单在独立的弹出层里，拿不到页面上的 DataContext，绑定求值时机也不可靠，
+        // 因此直接给每个菜单项装上命令与命令参数：命令来自主站 ViewModel，
+        // 命令参数是被右击的那个从站。
+        foreach (var item in menu.Items.OfType<MenuItem>())
+        {
+            item.CommandParameter = slave;
+            item.Command = (item.Tag as string) switch
+            {
+                MenuTagSetTarget => viewModel.SetTargetCommand,
+                MenuTagRename => viewModel.RenameSlaveCommand,
+                MenuTagKick => viewModel.KickCommand,
+                _ => null
+            };
+        }
     }
 
     private static T? FindAncestor<T>(DependencyObject? source) where T : DependencyObject

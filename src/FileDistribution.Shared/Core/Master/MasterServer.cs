@@ -293,12 +293,12 @@ public sealed class MasterServer : IAsyncDisposable
                 _rdBySlave.Remove(session.Id);
             }
 
-            _log.Warn($"开启 {session.Name} 的远程桌面失败：{ex.Message}");
+            _log.Warn($"开启 {session.DisplayName} 的远程桌面失败：{ex.Message}");
             return null;
         }
 
         RemoteDesktopSessionChanged?.Invoke(sessionId, session, true);
-        _log.Success($"已开启 {session.Name} 的远程桌面（会话 {sessionId}，UDP {RemoteDesktopPort}）。");
+        _log.Success($"已开启 {session.DisplayName} 的远程桌面（会话 {sessionId}，UDP {RemoteDesktopPort}）。");
         return sessionId;
     }
 
@@ -376,7 +376,7 @@ public sealed class MasterServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _log.Warn($"向 {session.Name} 转发输入事件失败：{ex.Message}");
+            _log.Warn($"向 {session.DisplayName} 转发输入事件失败：{ex.Message}");
         }
     }
 
@@ -440,7 +440,7 @@ public sealed class MasterServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _log.Warn($"向 {session.Name} 下发剪贴板同步开关失败：{ex.Message}");
+            _log.Warn($"向 {session.DisplayName} 下发剪贴板同步开关失败：{ex.Message}");
         }
     }
 
@@ -507,7 +507,7 @@ public sealed class MasterServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _log.Warn($"向 {session.Name} 发送剪贴板内容失败：{ex.Message}");
+            _log.Warn($"向 {session.DisplayName} 发送剪贴板内容失败：{ex.Message}");
         }
     }
 
@@ -529,12 +529,12 @@ public sealed class MasterServer : IAsyncDisposable
         {
             if (service.ApplyRemote(payload))
             {
-                _log.Info($"已接收 {session.Name} 的剪贴板内容并写入本机剪贴板。");
+                _log.Info($"已接收 {session.DisplayName} 的剪贴板内容并写入本机剪贴板。");
             }
         }
         catch (Exception ex)
         {
-            _log.Warn($"处理 {session.Name} 的剪贴板内容失败：{ex.Message}");
+            _log.Warn($"处理 {session.DisplayName} 的剪贴板内容失败：{ex.Message}");
         }
 
         // 通知订阅者（便于诊断剪贴板同步链路是否正常）。
@@ -729,7 +729,7 @@ public sealed class MasterServer : IAsyncDisposable
             }, default, cancellationToken).ConfigureAwait(false);
 
             SessionAdded?.Invoke(connection);
-            _log.Success($"从站已连接：{connection.Name}（{connection.RemoteAddress}）");
+            _log.Success($"从站已连接：{connection.DisplayName}（{connection.RemoteAddress}）");
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -758,6 +758,10 @@ public sealed class MasterServer : IAsyncDisposable
                         break;
                     case MessageTypes.TargetAck:
                         connection.HandleTargetAck(frame.Value.Message);
+                        break;
+                    case MessageTypes.SlaveNameAck:
+                        // 从站对"指定名称"的确认。
+                        connection.HandleSlaveNameAck(frame.Value.Message);
                         break;
                     case MessageTypes.SingleFileProbeAck:
                         connection.HandleSingleFileProbeAck(frame.Value.Message);
@@ -811,7 +815,7 @@ public sealed class MasterServer : IAsyncDisposable
             }
             else
             {
-                _log.Warn($"与从站 {connection.Name} 的连接中断：{ex.Message}");
+                _log.Warn($"与从站 {connection.DisplayName} 的连接中断：{ex.Message}");
             }
         }
         finally
@@ -838,7 +842,7 @@ public sealed class MasterServer : IAsyncDisposable
 
                 SessionRemoved?.Invoke(connection);
                 await connection.DisposeAsync().ConfigureAwait(false);
-                _log.Info($"从站已断开：{connection.Name}（{connection.RemoteAddress}）");
+                _log.Info($"从站已断开：{connection.DisplayName}（{connection.RemoteAddress}）");
             }
         }
     }
@@ -935,7 +939,7 @@ public sealed class MasterServer : IAsyncDisposable
                 .ToList();
             foreach (var session in stale)
             {
-                _log.Warn($"从站 {session.Name}（{session.RemoteAddress}）超过 60 秒无响应，判定为离线。");
+                _log.Warn($"从站 {session.DisplayName}（{session.RemoteAddress}）超过 60 秒无响应，判定为离线。");
                 session.MarkOffline();
                 session.Abort();
             }

@@ -644,7 +644,7 @@ public sealed class FileTransferViewModel : ObservableObject
     }
 
 
-    public string HeaderText => $"{_slave.Name}（{_slave.RemoteAddress}）";
+    public string HeaderText => $"{_slave.DisplayName}（{_slave.RemoteAddress}）";
 
     public string HintText =>
         "在左侧勾选文件或文件夹后传送到远端当前目录；在右侧勾选后传送到本机当前目录。传输失败时可选择重试当前项、跳过继续或完整重传。";

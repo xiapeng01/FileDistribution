@@ -10,6 +10,7 @@ using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
 using FileDistribution.Core.Files;
 using FileDistribution.Core.Discovery;
+using FileDistribution.Core.Identity;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Protocol;
 using FileDistribution.Core.Remote;
@@ -82,9 +83,22 @@ public sealed class SlaveAgent : IAsyncDisposable
     {
         _log = log;
         ClientId = Guid.NewGuid().ToString("N");
+
+        // 设备名由主站指定、从站保存：启动时读出上次主站给的名称，
+        // 握手时随 hello 上报，主站界面即可显示。
+        SlaveName = SlaveNameStore.Load();
     }
 
     public string ClientId { get; }
+
+    /// <summary>
+    /// 本机名称（设备名）：只由主站可改，由本机保存；
+    /// 空串表示主站尚未命名。
+    /// </summary>
+    public string SlaveName { get; private set; }
+
+    /// <summary>主站指定了新名称时触发（参数为新名称），宿主据此刷新界面显示。</summary>
+    public event Action<string>? SlaveNameChanged;
 
     /// <summary>客户端类型标识，随握手上报主站：gui（图形界面，默认）/ console（控制台）。</summary>
     public string ClientType { get; set; } = "gui";
@@ -270,7 +284,9 @@ public sealed class SlaveAgent : IAsyncDisposable
                 MachineName = Environment.MachineName,
                 AppVersion = BuildInfo.Version,
                 ClientType = ClientType,
-                AccessKey = _accessKey
+                AccessKey = _accessKey,
+                // 上报本机名称（设备名）：主站据此显示，并可在主站侧改名。
+                SlaveName = SlaveName
             }, default, cancellationToken).ConfigureAwait(false);
 
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -449,6 +465,11 @@ public sealed class SlaveAgent : IAsyncDisposable
 
             case MessageTypes.SetTarget:
                 await HandleSetTargetAsync(message, cancellationToken).ConfigureAwait(false);
+                return true;
+
+            case MessageTypes.SetSlaveName:
+                // 主站指定本机名称：校验后保存并回报。
+                await HandleSetSlaveNameAsync(message).ConfigureAwait(false);
                 return true;
 
             case MessageTypes.RunScript:
@@ -2094,6 +2115,45 @@ public sealed class SlaveAgent : IAsyncDisposable
 
         TargetDirectoryChanged?.Invoke(path);
         await SendNoticeAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 处理主站指定的本机名称：校验后保存到名称文件，并回报结果。
+    ///
+    /// 名称只由主站可改，本机不提供修改入口；保存位置在程序目录之外，
+    /// 因此升级替换程序目录不会把名称丢掉。
+    /// </summary>
+    private async Task HandleSetSlaveNameAsync(Envelope message)
+    {
+        var requested = message.SlaveName ?? string.Empty;
+        var error = SlaveNameStore.Validate(requested);
+
+        if (error is null)
+        {
+            var name = requested.Trim();
+            if (!SlaveNameStore.TrySave(name, out var saveError))
+            {
+                error = saveError;
+            }
+            else
+            {
+                SlaveName = name;
+                _log.Success($"主站已为本机指定名称：{name}");
+                SlaveNameChanged?.Invoke(name);
+            }
+        }
+        else
+        {
+            _log.Warn($"主站下发的名称不可用：{error}");
+        }
+
+        await SendAsync(new Envelope
+        {
+            Type = MessageTypes.SlaveNameAck,
+            Success = error is null,
+            SlaveName = SlaveName,
+            Message = error ?? $"名称已保存：{SlaveName}"
+        }).ConfigureAwait(false);
     }
 
     /// <summary>执行主站下发的前置/后置/CMD 脚本，并回报执行状态；前置/后置失败时等待主站决定（重试/继续/放弃）。</summary>

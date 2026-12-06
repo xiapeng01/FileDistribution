@@ -442,6 +442,17 @@
                             <DataTemplate>
                                 <Border Background="{StaticResource SoftBackground}" BorderBrush="{StaticResource BorderLight}"
                                         BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,8">
+                                    <Border.ContextMenu>
+                                        <!-- 次要操作收进右键菜单，右侧只留常用按钮。
+                                             命令与命令参数由 MasterView.OnSlaveContextMenuOpening
+                                             统一下发（弹出层里拿不到页面的 DataContext）。 -->
+                                        <ContextMenu ContextMenuOpening="OnSlaveContextMenuOpening">
+                                            <MenuItem Header="设置目录" Tag="setTarget" />
+                                            <MenuItem Header="改名" Tag="rename" />
+                                            <Separator />
+                                            <MenuItem Header="剔除" Tag="kick" />
+                                        </ContextMenu>
+                                    </Border.ContextMenu>
                                     <StackPanel>
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -457,10 +468,13 @@
 
                                             <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
+                                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
                                                                VerticalAlignment="Center"
                                                                TextTrimming="CharacterEllipsis"
-                                                               ToolTip="{Binding Name}" />
+                                                               ToolTip="{Binding DisplayName}" />
+                                                    <TextBlock Text="{Binding MachineName}" Style="{StaticResource Caption}"
+                                                               Margin="6,0,0,0" VerticalAlignment="Center"
+                                                               Visibility="{Binding HasSlaveName, Converter={StaticResource BoolToVisibility}}" />
                                                     <Border Background="#7C3AED" CornerRadius="4"
                                                             Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center"
                                                             Visibility="{Binding IsConsoleClient, Converter={StaticResource BoolToVisibility}}">
@@ -507,25 +521,18 @@
                                                         IsEnabled="{Binding CanAcceptJob}"
                                                         Command="{Binding DataContext.FileTransferCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}" />
+                                                <Button Content="重试" Style="{StaticResource SecondaryButton}"
+                                                        Padding="12,6" FontSize="12" Margin="0,0,6,0"
+                                                        ToolTip="重试该从站最近一次失败的分发或单文件传送（单文件优先断点续传）"
+                                                        Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}}"
+                                                        IsEnabled="{Binding CanAcceptJob}"
+                                                        Command="{Binding DataContext.RetryCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}" />
                                                 <Button Content="分发" Style="{StaticResource PrimaryButton}"
                                                         Padding="12,6" FontSize="12" Margin="0,0,6,0"
                                                         ToolTip="重新打包源目录并完整替换该从站的接收目录"
                                                         IsEnabled="{Binding CanAcceptJob}"
                                                         Command="{Binding DataContext.DeployOneCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                        CommandParameter="{Binding}" />
-                                                <Button Content="设置目录" Style="{StaticResource SecondaryButton}"
-                                                        Padding="12,6" FontSize="12" Margin="0,0,6,0"
-                                                        Command="{Binding DataContext.SetTargetCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                        CommandParameter="{Binding}" />
-                                                <Button Content="重试" Style="{StaticResource SecondaryButton}"
-                                                        Padding="12,6" FontSize="12" Margin="0,0,6,0"
-                                                        ToolTip="重试该从站最近一次分发或单文件传送（单文件优先断点续传）"
-                                                        IsEnabled="{Binding CanAcceptJob}"
-                                                        Command="{Binding DataContext.RetryCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                        CommandParameter="{Binding}" />
-                                                <Button Content="剔除" Style="{StaticResource DangerButton}"
-                                                        Padding="12,6" FontSize="12"
-                                                        Command="{Binding DataContext.KickCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}" />
                                             </StackPanel>
                                         </Grid>

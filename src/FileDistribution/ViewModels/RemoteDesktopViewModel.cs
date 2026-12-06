@@ -73,7 +73,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
 
     public SlaveConnection Slave => _slave;
 
-    public string Title => $"远程桌面 — {_slave.Name}（{_slave.MachineName}）";
+    public string Title => $"远程桌面 — {_slave.DisplayName}（{_slave.MachineName}）";
 
     /// <summary>画质档位名称列表。</summary>
     public IReadOnlyList<string> QualityNames { get; } = RdQualityPreset.Names;
@@ -266,12 +266,12 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         {
             await _server.SetClipboardSyncEnabledAsync(_slave, enabled).ConfigureAwait(false);
             _log.Info(enabled
-                ? $"已开启与 {_slave.Name} 的剪贴板同步。"
-                : $"已关闭与 {_slave.Name} 的剪贴板同步。");
+                ? $"已开启与 {_slave.DisplayName} 的剪贴板同步。"
+                : $"已关闭与 {_slave.DisplayName} 的剪贴板同步。");
         }
         catch (Exception ex)
         {
-            _log.Warn($"设置与 {_slave.Name} 的剪贴板同步失败：{ex.Message}");
+            _log.Warn($"设置与 {_slave.DisplayName} 的剪贴板同步失败：{ex.Message}");
         }
     }
 
@@ -342,7 +342,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         if (sessionId is null)
         {
             StatusText = "开启远程桌面失败：主站未启用远程桌面画面通道。";
-            _log.Warn($"开启 {_slave.Name} 的远程桌面失败。");
+            _log.Warn($"开启 {_slave.DisplayName} 的远程桌面失败。");
             return;
         }
 
@@ -376,7 +376,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             catch (Exception ex)
             {
                 StatusText = $"画面解码失败：{ex.Message}";
-                _log.Warn($"解码 {_slave.Name} 的远程桌面画面失败：{ex.Message}");
+                _log.Warn($"解码 {_slave.DisplayName} 的远程桌面画面失败：{ex.Message}");
             }
         });
     }
@@ -664,14 +664,14 @@ public sealed class RemoteDesktopViewModel : ObservableObject
                     {
                         failed++;
                         StatusText = $"传送 {name} 失败：{message}";
-                        _log.Warn($"拖放传送 {name} 到 {_slave.Name} 失败：{message}");
+                        _log.Warn($"拖放传送 {name} 到 {_slave.DisplayName} 失败：{message}");
                     }
                 }
                 catch (Exception ex)
                 {
                     failed++;
                     StatusText = $"传送 {name} 失败：{ex.Message}";
-                    _log.Warn($"拖放传送 {name} 到 {_slave.Name} 失败：{ex.Message}");
+                    _log.Warn($"拖放传送 {name} 到 {_slave.DisplayName} 失败：{ex.Message}");
                 }
             }
         }
@@ -681,7 +681,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         }
 
         StatusText = failed == 0
-            ? $"已传送 {succeeded} 个项目到 {_slave.Name}"
+            ? $"已传送 {succeeded} 个项目到 {_slave.DisplayName}"
             : $"传送完成：成功 {succeeded} 个，失败 {failed} 个";
     }
 

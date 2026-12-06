@@ -64,6 +64,7 @@ public sealed class MasterViewModel : ObservableObject
         RetryCommand = new AsyncRelayCommand(RetryAsync);
         KickCommand = new AsyncRelayCommand(KickAsync);
         SetTargetCommand = new AsyncRelayCommand(SetTargetAsync);
+        RenameSlaveCommand = new AsyncRelayCommand(RenameSlaveAsync);
         UpgradeSlaveCommand = new AsyncRelayCommand(UpgradeSlaveAsync,
             p => p is SlaveConnection { NeedsUpgrade: true });
         BrowseSourceCommand = new RelayCommand(BrowseSource);
@@ -114,6 +115,9 @@ public sealed class MasterViewModel : ObservableObject
     public AsyncRelayCommand KickCommand { get; }
 
     public AsyncRelayCommand SetTargetCommand { get; }
+
+    /// <summary>为指定从站指定名称（设备名）：只有主站能改，从站负责保存。</summary>
+    public AsyncRelayCommand RenameSlaveCommand { get; }
 
     public AsyncRelayCommand UpgradeSlaveCommand { get; }
 
@@ -416,15 +420,15 @@ public sealed class MasterViewModel : ObservableObject
         {
             if (accepted)
             {
-                _log.Success($"[{session.Name}] {message}");
+                _log.Success($"[{session.DisplayName}] {message}");
                 StatusMessage = string.IsNullOrEmpty(directory)
-                    ? $"来自 {session.Name} 的拖放内容：{message}"
-                    : $"来自 {session.Name} 的拖放内容已落到：{directory}";
+                    ? $"来自 {session.DisplayName} 的拖放内容：{message}"
+                    : $"来自 {session.DisplayName} 的拖放内容已落到：{directory}";
             }
             else
             {
-                _log.Warn($"[{session.Name}] 拖放内容未被接收：{message}");
-                StatusMessage = $"来自 {session.Name} 的拖放内容未被接收：{message}";
+                _log.Warn($"[{session.DisplayName}] 拖放内容未被接收：{message}");
+                StatusMessage = $"来自 {session.DisplayName} 的拖放内容未被接收：{message}";
             }
         });
 
@@ -435,11 +439,11 @@ public sealed class MasterViewModel : ObservableObject
             var text = string.IsNullOrWhiteSpace(output) ? "（无输出）" : output;
             if (success)
             {
-                _log.Info($"[{session.Name}] {stageName}：{text}");
+                _log.Info($"[{session.DisplayName}] {stageName}：{text}");
             }
             else
             {
-                _log.Error($"[{session.Name}] {stageName}失败：{text}");
+                _log.Error($"[{session.DisplayName}] {stageName}失败：{text}");
             }
         });
 
@@ -451,11 +455,11 @@ public sealed class MasterViewModel : ObservableObject
     {
         if (ok)
         {
-            _log.Success($"[{session.Name}] CMD 脚本执行完成：{output}");
+            _log.Success($"[{session.DisplayName}] CMD 脚本执行完成：{output}");
         }
         else
         {
-            _log.Error($"[{session.Name}] CMD 脚本执行失败：{output}");
+            _log.Error($"[{session.DisplayName}] CMD 脚本执行失败：{output}");
         }
     }
 
@@ -470,7 +474,7 @@ public sealed class MasterViewModel : ObservableObject
         var path = _settings.DefaultSlaveTargetDirectory;
         if (string.IsNullOrWhiteSpace(path))
         {
-            StatusMessage = $"从站 {session.Name} 的接收目录不可用，请右键或点击“设置目录”为其指定。";
+            StatusMessage = $"从站 {session.DisplayName} 的接收目录不可用，请右键该从站选择“设置目录”为其指定。";
             return;
         }
 
@@ -479,19 +483,19 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        _log.Info($"从站 {session.Name} 未配置可用的接收目录，正在下发默认目录：{path}");
+        _log.Info($"从站 {session.DisplayName} 未配置可用的接收目录，正在下发默认目录：{path}");
         var (ok, message) = await session.SetTargetAsync(path).ConfigureAwait(true);
 
         if (ok)
         {
-            _log.Success($"已为从站 {session.Name} 设置接收目录：{path}");
-            StatusMessage = $"已为 {session.Name} 设置接收目录";
+            _log.Success($"已为从站 {session.DisplayName} 设置接收目录：{path}");
+            StatusMessage = $"已为 {session.DisplayName} 设置接收目录";
         }
         else
         {
             // 不自动重试，避免从站反复上报导致循环；用户可手动“设置目录”。
-            _log.Warn($"为从站 {session.Name} 下发默认目录失败：{message}");
-            StatusMessage = $"为 {session.Name} 下发默认目录失败：{message}";
+            _log.Warn($"为从站 {session.DisplayName} 下发默认目录失败：{message}");
+            StatusMessage = $"为 {session.DisplayName} 下发默认目录失败：{message}";
         }
     }
 
@@ -588,17 +592,17 @@ public sealed class MasterViewModel : ObservableObject
             }
 
             _pushedDefaultTargets.Add(session.Id);
-            _log.Info($"从站 {session.Name} 未配置接收目录，先下发主站默认目录：{defaultTarget}");
+            _log.Info($"从站 {session.DisplayName} 未配置接收目录，先下发主站默认目录：{defaultTarget}");
 
             var (ok, message) = await session.SetTargetAsync(defaultTarget).ConfigureAwait(true);
             if (ok)
             {
-                _log.Success($"已为从站 {session.Name} 设置接收目录：{defaultTarget}");
+                _log.Success($"已为从站 {session.DisplayName} 设置接收目录：{defaultTarget}");
             }
             else
             {
-                _log.Warn($"为从站 {session.Name} 下发默认目录失败：{message}");
-                StatusMessage = $"为 {session.Name} 下发默认目录失败：{message}";
+                _log.Warn($"为从站 {session.DisplayName} 下发默认目录失败：{message}");
+                StatusMessage = $"为 {session.DisplayName} 下发默认目录失败：{message}";
             }
         }
     }
@@ -615,7 +619,7 @@ public sealed class MasterViewModel : ObservableObject
             : _settings.DefaultSlaveTargetDirectory;
 
         var input = _dialogs.PromptText("设置从站接收目录",
-            $"输入 {session.Name} 的接收目录（从站上不存在时会自动创建）：", initial);
+            $"输入 {session.DisplayName} 的接收目录（从站上不存在时会自动创建）：", initial);
 
         if (input is null)
         {
@@ -630,7 +634,7 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        _log.Info($"正在把从站 {session.Name} 的接收目录设置为：{path}");
+        _log.Info($"正在把从站 {session.DisplayName} 的接收目录设置为：{path}");
         var (ok, message) = await session.SetTargetAsync(path).ConfigureAwait(true);
 
         if (ok)
@@ -641,7 +645,49 @@ public sealed class MasterViewModel : ObservableObject
         else
         {
             StatusMessage = $"设置接收目录失败：{message}";
-            _log.Warn($"设置 {session.Name} 的接收目录失败：{message}");
+            _log.Warn($"设置 {session.DisplayName} 的接收目录失败：{message}");
+            _dialogs.ShowError("设置失败", message);
+        }
+    }
+
+    /// <summary>
+    /// 为从站指定名称（设备名）：名称只能由主站修改，从站保存后即使升级也不会丢失。
+    /// </summary>
+    private async Task RenameSlaveAsync(object? parameter)
+    {
+        if (parameter is not SlaveConnection session)
+        {
+            return;
+        }
+
+        var initial = session.HasSlaveName ? session.SlaveName : session.Name;
+        var input = _dialogs.PromptText("修改从站名称",
+            $"输入 {session.DisplayName} 的名称（由主站指定，从站会保存下来）：", initial);
+
+        if (input is null)
+        {
+            return;
+        }
+
+        var name = input.Trim();
+        if (name.Length == 0)
+        {
+            _dialogs.ShowError("名称无效", "名称不能为空。");
+            return;
+        }
+
+        _log.Info($"正在把从站 {session.DisplayName} 的名称设置为：{name}");
+        var (ok, message) = await session.SetSlaveNameAsync(name).ConfigureAwait(true);
+
+        if (ok)
+        {
+            StatusMessage = message;
+            _log.Success(message);
+        }
+        else
+        {
+            StatusMessage = $"设置名称失败：{message}";
+            _log.Warn($"设置 {session.DisplayName} 的名称失败：{message}");
             _dialogs.ShowError("设置失败", message);
         }
     }
@@ -1035,12 +1081,12 @@ public sealed class MasterViewModel : ObservableObject
 
         await EnsureDefaultTargetsAsync(new[] { session }).ConfigureAwait(true);
 
-        StatusMessage = $"正在向从站 {session.Name} 单独分发…";
+        StatusMessage = $"正在向从站 {session.DisplayName} 单独分发…";
         await DeployToSlaveAsync(session, package).ConfigureAwait(true);
 
         StatusMessage = session.Stage == SlaveStage.Completed
-            ? $"已分发到从站 {session.Name}"
-            : $"向从站 {session.Name} 单独分发失败";
+            ? $"已分发到从站 {session.DisplayName}"
+            : $"向从站 {session.DisplayName} 单独分发失败";
     }
 
     /// <summary>
@@ -1103,7 +1149,7 @@ public sealed class MasterViewModel : ObservableObject
         ScriptTargets.Add(new ScriptTargetOption("所有已连接从站", null));
         foreach (var slave in Slaves)
         {
-            ScriptTargets.Add(new ScriptTargetOption(slave.Name, slave));
+            ScriptTargets.Add(new ScriptTargetOption(slave.DisplayName, slave));
         }
 
         SelectedScriptTarget = ScriptTargets.FirstOrDefault(t => t.Slave is not null && t.Slave == previous)
@@ -1113,7 +1159,7 @@ public sealed class MasterViewModel : ObservableObject
         QuickScriptTargets.Add(new ScriptTargetOption("所有已连接从站", null));
         foreach (var slave in Slaves)
         {
-            QuickScriptTargets.Add(new ScriptTargetOption(slave.Name, slave));
+            QuickScriptTargets.Add(new ScriptTargetOption(slave.DisplayName, slave));
         }
 
         SelectedQuickScriptTarget = QuickScriptTargets.FirstOrDefault(t => t.Slave is not null && t.Slave == previousQuick)
@@ -1129,7 +1175,7 @@ public sealed class MasterViewModel : ObservableObject
         FileTargets.Add(new ScriptTargetOption("所有已连接从站", null));
         foreach (var slave in Slaves)
         {
-            FileTargets.Add(new ScriptTargetOption(slave.Name, slave));
+            FileTargets.Add(new ScriptTargetOption(slave.DisplayName, slave));
         }
 
         SelectedFileTarget = FileTargets.FirstOrDefault(t => t.Slave is not null && t.Slave == previous)
@@ -1379,7 +1425,7 @@ public sealed class MasterViewModel : ObservableObject
         if (!slave.NeedsUpgrade)
         {
             _dialogs.ShowError("无需升级",
-                $"{slave.Name} 的版本（{slave.AppVersion}）不低于升级包版本（{targetVersionText}），无需升级。");
+                $"{slave.DisplayName} 的版本（{slave.AppVersion}）不低于升级包版本（{targetVersionText}），无需升级。");
             return;
         }
 
@@ -1396,8 +1442,8 @@ public sealed class MasterViewModel : ObservableObject
         IsPackaging = true;
         try
         {
-            StatusMessage = $"正在打包升级源目录（{targetVersionText}）用于升级 {slave.Name}…";
-            _log.Info($"开始打包 {appDir} 用于升级：{slave.Name}（当前版本 {slave.AppVersion} → {targetVersionText}）");
+            StatusMessage = $"正在打包升级源目录（{targetVersionText}）用于升级 {slave.DisplayName}…";
+            _log.Info($"开始打包 {appDir} 用于升级：{slave.DisplayName}（当前版本 {slave.AppVersion} → {targetVersionText}）");
 
             var progress = new Progress<string>(text => StatusMessage = text);
             var filter = CreateUpgradeFilter(appDir, excludeConsoleDirs: !slave.IsConsoleClient);
@@ -1408,24 +1454,24 @@ public sealed class MasterViewModel : ObservableObject
 
             _log.Info($"升级包已生成：{package.FileName}（{package.SizeText}）");
 
-            StatusMessage = $"正在向 {slave.Name} 发送升级包…";
+            StatusMessage = $"正在向 {slave.DisplayName} 发送升级包…";
             await slave.SendUpgradeAsync(package).ConfigureAwait(true);
 
             if (slave.Stage == SlaveStage.Completed)
             {
-                _log.Success($"升级指令已下发给 {slave.Name}：从站将自动退出、替换程序并重启上线。");
-                StatusMessage = $"已向 {slave.Name} 下发升级指令，等待其重启上线";
+                _log.Success($"升级指令已下发给 {slave.DisplayName}：从站将自动退出、替换程序并重启上线。");
+                StatusMessage = $"已向 {slave.DisplayName} 下发升级指令，等待其重启上线";
             }
             else
             {
-                _log.Error($"升级 {slave.Name} 失败：{slave.ErrorMessage}");
-                StatusMessage = $"升级 {slave.Name} 失败：{slave.ErrorMessage}";
+                _log.Error($"升级 {slave.DisplayName} 失败：{slave.ErrorMessage}");
+                StatusMessage = $"升级 {slave.DisplayName} 失败：{slave.ErrorMessage}";
             }
         }
         catch (Exception ex)
         {
-            _log.Error($"升级 {slave.Name} 失败：{ex.Message}");
-            StatusMessage = $"升级 {slave.Name} 失败：{ex.Message}";
+            _log.Error($"升级 {slave.DisplayName} 失败：{ex.Message}");
+            StatusMessage = $"升级 {slave.DisplayName} 失败：{ex.Message}";
         }
         finally
         {
@@ -1571,7 +1617,7 @@ public sealed class MasterViewModel : ObservableObject
 
     private async Task<bool> SendForcedUpgradeAsync(SlaveConnection slave, DeployPackage package)
     {
-        _log.Info($"正在向 {slave.Name}（当前版本 {slave.AppVersion}）强制下发主站版本…");
+        _log.Info($"正在向 {slave.DisplayName}（当前版本 {slave.AppVersion}）强制下发主站版本…");
         await slave.SendUpgradeAsync(package).ConfigureAwait(true);
 
         // 升级成功后从站会自行退出，连接可能已经断开，按“已完成/已断开且无错误”视为成功。
@@ -1580,11 +1626,11 @@ public sealed class MasterViewModel : ObservableObject
 
         if (ok)
         {
-            _log.Success($"已向 {slave.Name} 强制下发升级包，等待其重启上线。");
+            _log.Success($"已向 {slave.DisplayName} 强制下发升级包，等待其重启上线。");
         }
         else
         {
-            _log.Error($"向 {slave.Name} 强制下发升级包失败：{slave.ErrorMessage ?? slave.Detail}");
+            _log.Error($"向 {slave.DisplayName} 强制下发升级包失败：{slave.ErrorMessage ?? slave.Detail}");
         }
 
         return ok;
@@ -1717,16 +1763,16 @@ public sealed class MasterViewModel : ObservableObject
             foreach (var slave in targets)
             {
                 var (ok, output) = await slave.RunCommandAsync(item.Text).ConfigureAwait(true);
-                item.SetResult(slave.Name, ok, output);
+                item.SetResult(slave.DisplayName, ok, output);
 
                 if (ok)
                 {
-                    _log.Success($"[{slave.Name}] CMD 脚本执行成功：{output}");
+                    _log.Success($"[{slave.DisplayName}] CMD 脚本执行成功：{output}");
                 }
                 else
                 {
                     failed++;
-                    _log.Error($"[{slave.Name}] CMD 脚本执行失败：{output}");
+                    _log.Error($"[{slave.DisplayName}] CMD 脚本执行失败：{output}");
                 }
             }
 
@@ -1793,7 +1839,7 @@ public sealed class MasterViewModel : ObservableObject
         {
             var item = scripts[i];
             _ = item.TryGetIntervalSeconds(out var intervalSeconds);
-            _log.Info($"向 {slave.Name} 下发脚本 [{i + 1}/{scripts.Count}]：{item.Text}");
+            _log.Info($"向 {slave.DisplayName} 下发脚本 [{i + 1}/{scripts.Count}]：{item.Text}");
 
             await slave.SendCommandAsync(item.Text).ConfigureAwait(true);
 
@@ -1848,16 +1894,16 @@ public sealed class MasterViewModel : ObservableObject
                 var (ok, output) = await slave.RunCommandAsync(script).ConfigureAwait(true);
                 var elapsed = DateTime.UtcNow - started;
 
-                AddQuickScriptResult(new QuickScriptResult(slave.Name, ok, output, elapsed));
+                AddQuickScriptResult(new QuickScriptResult(slave.DisplayName, ok, output, elapsed));
 
                 if (ok)
                 {
-                    _log.Success($"[{slave.Name}] CMD 脚本执行成功（{elapsed.TotalSeconds:0.0} 秒）：{output}");
+                    _log.Success($"[{slave.DisplayName}] CMD 脚本执行成功（{elapsed.TotalSeconds:0.0} 秒）：{output}");
                 }
                 else
                 {
                     failed++;
-                    _log.Error($"[{slave.Name}] CMD 脚本执行失败（{elapsed.TotalSeconds:0.0} 秒）：{output}");
+                    _log.Error($"[{slave.DisplayName}] CMD 脚本执行失败（{elapsed.TotalSeconds:0.0} 秒）：{output}");
                 }
             }
 
@@ -1935,16 +1981,16 @@ public sealed class MasterViewModel : ObservableObject
             };
 
             _log.Info(canResume
-                ? $"正在从断点重试向 {session.Name} 传送单文件：{fileRequest.FileName}"
-                : $"源文件已变化，改为完整重传：{fileRequest.FileName} → {session.Name}");
+                ? $"正在从断点重试向 {session.DisplayName} 传送单文件：{fileRequest.FileName}"
+                : $"源文件已变化，改为完整重传：{fileRequest.FileName} → {session.DisplayName}");
             StatusMessage = canResume
-                ? $"正在从断点重试向 {session.Name} 传送单文件…"
-                : $"正在重新向 {session.Name} 传送单文件…";
+                ? $"正在从断点重试向 {session.DisplayName} 传送单文件…"
+                : $"正在重新向 {session.DisplayName} 传送单文件…";
             await SendSingleFileToSlaveAsync(session, retryRequest).ConfigureAwait(true);
 
             StatusMessage = session.Stage == SlaveStage.Completed
-                ? $"单文件重试成功：{session.Name}"
-                : $"单文件重试失败：{session.Name}";
+                ? $"单文件重试成功：{session.DisplayName}"
+                : $"单文件重试失败：{session.DisplayName}";
             return;
         }
 
@@ -1956,13 +2002,13 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        _log.Info($"正在重试从站 {session.Name}…");
-        StatusMessage = $"正在重试从站 {session.Name}…";
+        _log.Info($"正在重试从站 {session.DisplayName}…");
+        StatusMessage = $"正在重试从站 {session.DisplayName}…";
         await DeployToSlaveAsync(session, package).ConfigureAwait(true);
 
         StatusMessage = session.Stage == SlaveStage.Completed
-            ? $"从站 {session.Name} 重试成功"
-            : $"从站 {session.Name} 重试失败";
+            ? $"从站 {session.DisplayName} 重试成功"
+            : $"从站 {session.DisplayName} 重试失败";
     }
 
     private async Task KickAsync(object? parameter)
@@ -1972,12 +2018,12 @@ public sealed class MasterViewModel : ObservableObject
             return;
         }
 
-        if (!_dialogs.Confirm("移出从站", $"确定要把 {session.Name}（{session.RemoteAddress}）从分发列表中移除吗？"))
+        if (!_dialogs.Confirm("移出从站", $"确定要把 {session.DisplayName}（{session.RemoteAddress}）从分发列表中移除吗？"))
         {
             return;
         }
 
-        _log.Warn($"正在移除从站：{session.Name}（{session.RemoteAddress}）");
+        _log.Warn($"正在移除从站：{session.DisplayName}（{session.RemoteAddress}）");
         await _server.KickAsync(session).ConfigureAwait(true);
         Slaves.Remove(session);
         OnPropertyChanged(nameof(SlaveCount));

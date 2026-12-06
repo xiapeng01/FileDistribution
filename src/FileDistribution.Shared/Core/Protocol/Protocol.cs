@@ -107,6 +107,15 @@ public static class MessageTypes
     /// 负载是画面上的归一化坐标，从站据此探测自己屏幕上该位置对应的目录。
     /// </summary>
     public const string ClipDropResolve = "clipDropRes";
+
+    /// <summary>
+    /// 主站为从站指定名称（主站 → 从站）。
+    /// 从站保存后回 <see cref="SlaveNameAck"/>；名称只由主站可改。
+    /// </summary>
+    public const string SetSlaveName = "setName";
+
+    /// <summary>从站对指定名称的应答（从站 → 主站）。</summary>
+    public const string SlaveNameAck = "nameAck";
 }
 
 /// <summary>所有消息共用的信封结构，二进制负载由帧协议单独携带。</summary>
@@ -238,6 +247,12 @@ public sealed class Envelope
 
     /// <summary>拖放落点的归一化 Y 坐标（0..1，相对虚拟桌面）。</summary>
     public double DropY { get; set; }
+
+    /// <summary>
+    /// 从站名称（设备名）：只由主站可改，由从站保存。
+    /// 握手时从站上报当前名称，主站下发 setName 时携带新名称。
+    /// </summary>
+    public string? SlaveName { get; set; }
 
     /// <summary>
     /// 拖放传输的应答（主站 → 从站，走 clipDropAccept）：

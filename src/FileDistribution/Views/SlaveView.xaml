@@ -22,6 +22,7 @@
                         <TextBlock Text="{Binding StatusDetail}" Style="{StaticResource Caption}" Margin="0,7,0,0"
                                    TextWrapping="Wrap" />
                         <TextBlock Text="{Binding ScanHint}" Style="{StaticResource Caption}" Margin="0,3,0,0" />
+                        <TextBlock Text="{Binding SlaveDeviceName}" Style="{StaticResource Caption}" Margin="0,3,0,0" />
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">

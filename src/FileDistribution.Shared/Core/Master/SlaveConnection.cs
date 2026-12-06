@@ -6,6 +6,7 @@ using System.Text.Json;
 using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
 using FileDistribution.Core.Files;
+using FileDistribution.Core.Identity;
 using FileDistribution.Core.Protocol;
 
 namespace FileDistribution.Core.Master;
@@ -43,6 +44,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     private readonly SemaphoreSlim _deployLock = new(1, 1);
     private TaskCompletionSource<Envelope>? _resultSource;
     private TaskCompletionSource<Envelope>? _targetAckSource;
+    private TaskCompletionSource<Envelope>? _nameAckSource;
     private TaskCompletionSource<Envelope>? _probeSource;
     private TaskCompletionSource<Envelope>? _batchAckSource;
     private TaskCompletionSource<IReadOnlyList<FilePlaceDto>>? _placesSource;
@@ -79,6 +81,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     private long _lastActivityTicks = DateTime.UtcNow.Ticks;
     private string _remoteTargetDirectory = string.Empty;
     private bool _needsTarget;
+    private string? _slaveName;
 
     public SlaveConnection(FrameChannel channel, Envelope hello, string remoteAddress, Action abortTransport)
     {
@@ -91,11 +94,37 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         ClientType = string.IsNullOrWhiteSpace(hello.ClientType) ? "gui" : hello.ClientType!;
         RemoteAddress = remoteAddress;
         ConnectedAt = DateTime.Now;
+
+        // 从站上报的设备名（主站此前指定的）：握手时一并带来，直接显示。
+        SlaveName = string.IsNullOrWhiteSpace(hello.SlaveName) ? null : hello.SlaveName!.Trim();
     }
 
     public string Id { get; }
 
     public string Name { get; }
+
+    /// <summary>
+    /// 主站为该从站指定的名称（设备名）；为空表示主站尚未命名。
+    /// 该名称由从站保存，升级后依然保留。
+    /// </summary>
+    public string? SlaveName
+    {
+        get => _slaveName;
+        private set
+        {
+            if (SetProperty(ref _slaveName, value))
+            {
+                OnPropertyChanged(nameof(DisplayName));
+                OnPropertyChanged(nameof(HasSlaveName));
+            }
+        }
+    }
+
+    /// <summary>界面上显示的名称：优先用主站指定的设备名，没有则用从站自己的客户端名。</summary>
+    public string DisplayName => string.IsNullOrWhiteSpace(SlaveName) ? Name : SlaveName!;
+
+    /// <summary>是否已有主站指定的名称（用于在界面上额外显示机器名）。</summary>
+    public bool HasSlaveName => !string.IsNullOrWhiteSpace(SlaveName);
 
     public string MachineName { get; }
 
@@ -156,6 +185,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
                 OnPropertyChanged(nameof(StageText));
                 OnPropertyChanged(nameof(IsBusy));
                 OnPropertyChanged(nameof(CanAcceptJob));
+                OnPropertyChanged(nameof(CanRetry));
             }
         }
     }
@@ -241,6 +271,12 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     public bool IsBusy => Stage is SlaveStage.Transferring or SlaveStage.Verifying or SlaveStage.Extracting;
 
     public bool CanAcceptJob => Stage is SlaveStage.Waiting or SlaveStage.Completed or SlaveStage.Failed;
+
+    /// <summary>
+    /// 最近一次任务失败时才需要重试：主站界面据此只在必要时显示「重试」按钮，
+    /// 避免每台从站后面都挂一排用不上的按钮。
+    /// </summary>
+    public bool CanRetry => Stage is SlaveStage.Failed;
 
     public bool HasError => !string.IsNullOrWhiteSpace(ErrorMessage);
 
@@ -1558,6 +1594,71 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
     internal void HandleTargetAck(Envelope message)
     {
         var source = Interlocked.CompareExchange(ref _targetAckSource, null, null);
+        source?.TrySetResult(message);
+    }
+
+    /// <summary>
+    /// 主站为从站指定名称（设备名），并等待从站保存后确认。
+    ///
+    /// 名称只由主站可改：从站收到后校验并写入名称文件，升级不会丢失。
+    /// </summary>
+    public async Task<(bool Ok, string Message)> SetSlaveNameAsync(string name,
+        CancellationToken cancellationToken = default)
+    {
+        var trimmed = (name ?? string.Empty).Trim();
+        var invalid = SlaveNameStore.Validate(trimmed);
+        if (invalid is not null)
+        {
+            return (false, invalid);
+        }
+
+        var source = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _nameAckSource, source);
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+
+        try
+        {
+            await SendAsync(new Envelope
+            {
+                Type = MessageTypes.SetSlaveName,
+                SlaveName = trimmed,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }, default, linked.Token).ConfigureAwait(false);
+
+            var ack = await source.Task.WaitAsync(TimeSpan.FromSeconds(15), linked.Token).ConfigureAwait(false);
+
+            if (ack.Success && !string.IsNullOrWhiteSpace(ack.SlaveName))
+            {
+                SlaveName = ack.SlaveName!.Trim();
+            }
+
+            var message = string.IsNullOrWhiteSpace(ack.Message)
+                ? (ack.Success ? "从站已保存名称" : "从站拒绝了该名称")
+                : ack.Message!;
+
+            return (ack.Success, message);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"设置名称失败：{ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _nameAckSource, null);
+        }
+    }
+
+    /// <summary>从站对 setName 的确认。</summary>
+    internal void HandleSlaveNameAck(Envelope message)
+    {
+        // 从站可能在没有对应请求时（例如补发）先报名称，这里一并刷新显示。
+        if (message.Success && !string.IsNullOrWhiteSpace(message.SlaveName))
+        {
+            SlaveName = message.SlaveName!.Trim();
+        }
+
+        var source = Interlocked.CompareExchange(ref _nameAckSource, null, null);
         source?.TrySetResult(message);
     }
 

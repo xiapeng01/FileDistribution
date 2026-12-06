@@ -6,6 +6,7 @@ using System.Windows.Media;
 using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
 using FileDistribution.Core.Discovery;
+using FileDistribution.Core.Identity;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Slave;
 using FileDistribution.Services;
@@ -43,6 +44,7 @@ public sealed class SlaveViewModel : ObservableObject
     private string _lastResultText = "—";
     private bool? _lastResultSuccess;
     private string _targetWarningText = string.Empty;
+    private string _slaveDeviceName = SlaveNameStore.Load();
 
     public SlaveViewModel(AppSettings settings, SettingsService settingsService, LogService log, IDialogService dialogs)
     {
@@ -256,6 +258,34 @@ public sealed class SlaveViewModel : ObservableObject
     }
 
     public string ClientName => _settings.ClientName;
+
+    /// <summary>
+    /// 本机名称（设备名）的显示文本。
+    /// 该名称只能由主站修改，从站这边只读展示。
+    /// </summary>
+    public string SlaveDeviceName => string.IsNullOrWhiteSpace(_slaveDeviceName)
+        ? "本机名称：尚未被主站命名"
+        : $"本机名称：{_slaveDeviceName}（由主站指定）";
+
+    /// <summary>刷新本机名称显示。</summary>
+    private void RefreshSlaveName(string name)
+    {
+        var value = (name ?? string.Empty).Trim();
+        if (string.Equals(_slaveDeviceName, value, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _slaveDeviceName = value;
+        OnPropertyChanged(nameof(SlaveDeviceName));
+    }
+
+    /// <summary>主站指定了新名称：刷新显示并记入日志。</summary>
+    private void OnSlaveNameChanged(string name)
+    {
+        RefreshSlaveName(name);
+        _log.Success($"主站已为本机指定名称：{name}");
+    }
 
     public async Task StartAsync()
     {
@@ -896,6 +926,8 @@ public sealed class SlaveViewModel : ObservableObject
             UiDispatcher.Post(() => OnDropUploadRejected(reason));
         agent.DropTargetResolved += directory =>
             UiDispatcher.Post(() => OnDropTargetResolved(directory));
+        agent.SlaveNameChanged += name =>
+            UiDispatcher.Post(() => OnSlaveNameChanged(name));
 
         try
         {
@@ -910,6 +942,7 @@ public sealed class SlaveViewModel : ObservableObject
             StatusText = $"已连接到主站 {agent.MasterName}";
             StatusDetail = beacon.EndpointText;
             RefreshTargetWarning();
+            RefreshSlaveName(agent.SlaveName);
 
             _settings.RememberedMasterHost = beacon.Host;
             _settings.RememberedMasterPort = beacon.Port;
