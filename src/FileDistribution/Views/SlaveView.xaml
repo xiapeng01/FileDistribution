@@ -93,7 +93,7 @@
                                 Padding="14,6" FontSize="12" Command="{Binding AddManualMasterCommand}" />
                         <TextBlock Text="手动添加的主站" Style="{StaticResource SectionTitle}" />
                     </DockPanel>
-                    <TextBlock Text="跨网段广播扫不到时，可手动添加主站地址；每次扫描都会探测这些地址，主站在线时自动加入上面的列表。"
+                    <TextBlock Text="跨网段或 FRP 场景广播扫不到时，可手动添加主站地址；自动连接时会按填写的主机和端口直接 TCP 连接，不依赖 UDP 发现。点击某一条的“连接”可强制切换到该主站：成功后断开其它连接、只保留这一条，失败则保留原连接。"
                                Style="{StaticResource Caption}" Margin="0,4,0,10" TextWrapping="Wrap" />
 
                     <TextBlock Text="暂无手动添加的主站，点击右上角“添加主站”。"
@@ -110,6 +110,7 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
 
                                         <StackPanel VerticalAlignment="Center">
@@ -118,14 +119,20 @@
                                         </StackPanel>
 
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
-                                                    Margin="12,0,16,0">
+                                                    Margin="12,0,12,0">
                                             <TextBlock Text="已发现" Foreground="#16A34A" Style="{StaticResource Caption}"
                                                        Visibility="{Binding IsOnline, Converter={StaticResource BoolToVisibility}}" />
                                             <TextBlock Text="未发现" Style="{StaticResource Caption}"
                                                        Visibility="{Binding IsOnline, Converter={StaticResource InverseBoolToVisibility}}" />
                                         </StackPanel>
 
-                                        <Button Grid.Column="2" Content="删除" Style="{StaticResource DangerButton}"
+                                        <Button Grid.Column="2" Content="连接" Style="{StaticResource SecondaryButton}"
+                                                Padding="14,6" FontSize="12" Margin="0,0,8,0"
+                                                IsEnabled="{Binding DataContext.IsNotConnecting, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                Command="{Binding DataContext.ConnectManualMasterCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}" />
+
+                                        <Button Grid.Column="3" Content="删除" Style="{StaticResource DangerButton}"
                                                 Padding="14,6" FontSize="12"
                                                 Command="{Binding DataContext.RemoveManualMasterCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                 CommandParameter="{Binding}" />

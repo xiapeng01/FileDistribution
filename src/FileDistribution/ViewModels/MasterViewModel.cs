@@ -65,6 +65,9 @@ public sealed class MasterViewModel : ObservableObject
         KickCommand = new AsyncRelayCommand(KickAsync);
         SetTargetCommand = new AsyncRelayCommand(SetTargetAsync);
         RenameSlaveCommand = new AsyncRelayCommand(RenameSlaveAsync);
+        KickCommand.ExecutionFailed += (_, ex) => ReportCommandFailure("剔除从站", ex);
+        SetTargetCommand.ExecutionFailed += (_, ex) => ReportCommandFailure("设置接收目录", ex);
+        RenameSlaveCommand.ExecutionFailed += (_, ex) => ReportCommandFailure("修改从站名称", ex);
         UpgradeSlaveCommand = new AsyncRelayCommand(UpgradeSlaveAsync,
             p => p is SlaveConnection { NeedsUpgrade: true });
         BrowseSourceCommand = new RelayCommand(BrowseSource);
@@ -286,8 +289,9 @@ public sealed class MasterViewModel : ObservableObject
 
     public string RunningBrush => IsRunning ? "#16A34A" : "#9CA3AF";
 
-    public string ListenText =>
-        $"监听端口 {_settings.TcpPort} · 发现端口 {_settings.DiscoveryPort} · 本机 {NetworkHelper.GetLocalIpv4List()}";
+    public string ListenText => _settings.EnableDiscovery
+        ? $"监听端口 {_settings.TcpPort} · 发现端口 {_settings.DiscoveryPort} · 本机 {NetworkHelper.GetLocalIpv4List()}"
+        : $"监听端口 {_settings.TcpPort} · 发现已关闭 · 本机 {NetworkHelper.GetLocalIpv4List()}";
 
     public async Task StartAsync()
     {
@@ -300,6 +304,8 @@ public sealed class MasterViewModel : ObservableObject
         {
             var server = new MasterServer(_log) { Name = _settings.ClientName };
             server.AccessKey = _settings.AccessKey;
+            server.AdvertisedHost = _settings.AdvertisedHost;
+            server.EnableDiscovery = _settings.EnableDiscovery;
             server.SessionAdded += OnSessionAdded;
             server.SessionRemoved += OnSessionRemoved;
             server.SessionNotified += OnSessionNotified;
@@ -308,9 +314,12 @@ public sealed class MasterViewModel : ObservableObject
                 .ConfigureAwait(true);
             _server = server;
             IsRunning = true;
-            StatusMessage = $"主站已启动，等待从站连接（TCP {_settings.TcpPort}）";
+            var discoveryText = _settings.EnableDiscovery
+                ? $"发现端口 {_settings.DiscoveryPort}"
+                : "发现已关闭";
+            StatusMessage = $"主站已启动，等待从站连接（TCP {_settings.TcpPort}，{discoveryText}）";
             OnPropertyChanged(nameof(ListenText));
-            _log.Success($"主站已启动：TCP {_settings.TcpPort}，UDP {_settings.DiscoveryPort}");
+            _log.Success($"主站已启动：TCP {_settings.TcpPort}，{discoveryText}");
 
             if (!string.IsNullOrEmpty(server.DiscoveryError))
             {
@@ -381,6 +390,16 @@ public sealed class MasterViewModel : ObservableObject
         OnPropertyChanged(nameof(ListenText));
     }
 
+    /// <summary>供视图在交互失败时统一提示用户，避免静默无响应。</summary>
+    public void ShowError(string title, string message) => _dialogs.ShowError(title, message);
+
+    /// <summary>右键菜单命令抛出未预期异常时记日志并弹窗，不再静默吞掉。</summary>
+    private void ReportCommandFailure(string action, Exception ex)
+    {
+        _log.Error($"[{action}] 操作失败：{ex.Message}");
+        _dialogs.ShowError("操作失败", $"{action}失败：{ex.Message}");
+    }
+
     private void OnSessionAdded(SlaveConnection session)
     {
         session.CommandFinished += OnCommandFinished;
@@ -395,6 +414,10 @@ public sealed class MasterViewModel : ObservableObject
 
             OnPropertyChanged(nameof(SlaveCount));
             OnPropertyChanged(nameof(SlaveCountText));
+
+            // 每次新连接都重新以主站目录为准：清掉同 ID 旧会话的标记并立即下发一次。
+            _pushedDefaultTargets.Remove(session.Id);
+            _ = ApplyDefaultTargetAsync(session);
         });
     }
 
@@ -463,10 +486,10 @@ public sealed class MasterViewModel : ObservableObject
         }
     }
 
-    /// <summary>从站没有可用的接收目录时，自动下发主站配置的默认目录。</summary>
+    /// <summary>每次连接后都下发主站配置的默认目录：主站目录优先，不采纳从站自报的“已配置”状态。</summary>
     private async Task ApplyDefaultTargetAsync(SlaveConnection session)
     {
-        if (!session.NeedsTarget || !Slaves.Contains(session))
+        if (!Slaves.Contains(session))
         {
             return;
         }
@@ -474,16 +497,17 @@ public sealed class MasterViewModel : ObservableObject
         var path = _settings.DefaultSlaveTargetDirectory;
         if (string.IsNullOrWhiteSpace(path))
         {
-            StatusMessage = $"从站 {session.DisplayName} 的接收目录不可用，请右键该从站选择“设置目录”为其指定。";
+            StatusMessage = "主站未配置默认接收目录，请右键该从站选择“设置目录”为其指定。";
             return;
         }
 
+        // 每次连接只下发一次；从站确认后的 notice 也会走到这里，不能重复下发。
         if (!_pushedDefaultTargets.Add(session.Id))
         {
             return;
         }
 
-        _log.Info($"从站 {session.DisplayName} 未配置可用的接收目录，正在下发默认目录：{path}");
+        _log.Info($"从站 {session.DisplayName} 已连接，正在下发主站默认目录：{path}");
         var (ok, message) = await session.SetTargetAsync(path).ConfigureAwait(true);
 
         if (ok)
@@ -572,8 +596,7 @@ public sealed class MasterViewModel : ObservableObject
     };
 
     /// <summary>
-    /// 分发前确保从站有接收目录：从站未配置时下发主站默认目录（从站上会自动创建）；
-    /// 从站已配置自己的目录则不覆盖，目录不存在时由从站在执行前创建。
+    /// 分发前兜底下发主站默认目录：连接时已下发过则跳过，避免重复覆盖用户中途手动设置的目录。
     /// </summary>
     private async Task EnsureDefaultTargetsAsync(IReadOnlyList<SlaveConnection> targets)
     {
@@ -585,14 +608,14 @@ public sealed class MasterViewModel : ObservableObject
 
         foreach (var session in targets)
         {
-            // 只处理从站自己报告"尚未配置接收目录"的会话，不覆盖从站已设置的目录。
-            if (!session.NeedsTarget || _pushedDefaultTargets.Contains(session.Id))
+            // 主站目录优先；连接时已下发过就不再重复，防止覆盖用户中途手动设置的目录。
+            if (_pushedDefaultTargets.Contains(session.Id))
             {
                 continue;
             }
 
             _pushedDefaultTargets.Add(session.Id);
-            _log.Info($"从站 {session.DisplayName} 未配置接收目录，先下发主站默认目录：{defaultTarget}");
+            _log.Info($"从站 {session.DisplayName} 分发前补发主站默认目录：{defaultTarget}");
 
             var (ok, message) = await session.SetTargetAsync(defaultTarget).ConfigureAwait(true);
             if (ok)
@@ -612,6 +635,7 @@ public sealed class MasterViewModel : ObservableObject
     {
         if (parameter is not SlaveConnection session)
         {
+            _dialogs.ShowError("操作失败", "未找到对应的从站，请重新右键点击从站卡片后再试。");
             return;
         }
         var initial = !string.IsNullOrWhiteSpace(session.RemoteTargetDirectory)
@@ -657,6 +681,7 @@ public sealed class MasterViewModel : ObservableObject
     {
         if (parameter is not SlaveConnection session)
         {
+            _dialogs.ShowError("操作失败", "未找到对应的从站，请重新右键点击从站卡片后再试。");
             return;
         }
 
@@ -2013,8 +2038,15 @@ public sealed class MasterViewModel : ObservableObject
 
     private async Task KickAsync(object? parameter)
     {
-        if (parameter is not SlaveConnection session || _server is null)
+        if (parameter is not SlaveConnection session)
         {
+            _dialogs.ShowError("操作失败", "未找到对应的从站，请重新右键点击从站卡片后再试。");
+            return;
+        }
+
+        if (_server is null)
+        {
+            _dialogs.ShowError("操作失败", "主站服务尚未启动，无法剔除从站。");
             return;
         }
 

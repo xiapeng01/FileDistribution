@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -14,25 +15,60 @@ namespace FileDistribution.SlaveConsole;
 
 /// <summary>
 /// 从站控制台版：完整从站功能，但不持久化参数。
-/// 不带参数：交互模式——输入接收目录与主站 IP；为空或不可达则自动扫描；
-/// 仅一个主站自动连接，多个主站倒计时 20 秒人工选择（超时连第一个）；断开后定时自动重连并打印提示。
-/// --auto：静默模式——跳过全部人工输入，自动连接扫描到的第一个主站；
-/// 接收目录以主站下发的为准，主站未下发时回退程序目录下的 tmp；被主站移出后自动重新扫描（适合计划任务/服务运行）。
-/// --resume-upgrade：升级重启内部参数——跳过输入，直接重连升级前保存的主站；恢复信息失效时退回自动扫描。
-/// --admin：以管理员权限运行（触发 UAC 提权重启）；提权后主站下发的脚本以管理员权限执行。
+/// 启动过程没有任何人工交互，完全兼容以系统服务方式运行：
+/// 不带参数：后台扫描局域网主站，连接第一个扫描到的主站；接收目录由主站指定，
+/// 主站未指定时回退到程序目录下的 tmp。此行为保持不变。
+/// 带参启动使用具名参数：dir=&lt;目录&gt;、host=&lt;地址&gt;、port=&lt;端口&gt;、reg（注册计划任务）。
+/// 参数名支持 --、-、/ 三种前导符（也可不带），值可用空格或 = 分隔；-- 之后的内容按位置参数处理。
+/// 指定的主机或端口连不上时，回退到扫描并连接第一个扫描到的主站。
+/// 其它参数：access-key &lt;密钥&gt;、upload &lt;路径&gt;、admin（UAC 提权）、resume-upgrade（升级重启内部参数）。
+/// 拖到 exe 上启动的文件/文件夹会被识别出来，连上主站后自动上传。
 /// </summary>
 internal static class Program
 {
     private const int DefaultTcpPort = 5177;
     private const int DefaultDiscoveryPort = 5178;
-    private const string ResumeArgument = "--resume-upgrade";
-    private const string AdminArgument = "--admin";
-    private const string ResumeFileName = "upgrade-resume.json";
-    private const int ResumeMaxFailures = 3;
-    private const int ManualChoiceSeconds = 20;
 
-    /// <summary>访问密钥参数名：--access-key &lt;密钥&gt;。</summary>
-    private const string AccessKeyArgument = "--access-key";
+    /// <summary>参数前导符：-- 为长选项，- 为短选项，/ 为 Windows 风格选项；不带前导符也兼容。</summary>
+    private const string LongOptionPrefix = "--";
+    private const string ShortOptionPrefix = "-";
+    private const string SlashOptionPrefix = "/";
+
+    private const string ResumeArgument = "resume-upgrade";
+    private const string AdminArgument = "admin";
+    private const string AutoArgument = "auto";
+
+    /// <summary>显式指定要上传到主站的文件/文件夹（可重复使用）。</summary>
+    private const string UploadArgument = "upload";
+
+    /// <summary>具名参数：dir &lt;目录&gt;、host &lt;地址&gt;、port &lt;端口&gt;、reg。</summary>
+    private const string DirArgument = "dir";
+    private const string HostArgument = "host";
+    private const string PortArgument = "port";
+    private const string RegArgument = "reg";
+
+    /// <summary>控制台从站开机自启动计划任务名（与 GUI 的任务名区分）。</summary>
+    private const string ScheduledTaskName = "FileDistribution SlaveConsole AutoStart";
+
+    private const string ResumeFileName = "upgrade-resume.json";
+
+    /// <summary>连续重连失败多少次后放弃当前主站，转入扫描流程。</summary>
+    private const int MaxReconnectFallbackFailures = 3;
+
+    /// <summary>访问密钥参数名：access-key &lt;密钥&gt;。</summary>
+    private const string AccessKeyArgument = "access-key";
+
+    private const string HelpArgument = "help";
+    private const string HelpShortArgument = "h";
+    private const string HelpQuestionArgument = "?";
+
+    /// <summary>已知参数名（不带前导符）：判断下一个令牌是参数还是值时使用。</summary>
+    private static readonly HashSet<string> OptionNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        DirArgument, HostArgument, PortArgument, RegArgument,
+        UploadArgument, AccessKeyArgument, AdminArgument, AutoArgument, ResumeArgument,
+        HelpArgument, HelpShortArgument, HelpQuestionArgument
+    };
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan ReScanDelayAfterKick = TimeSpan.FromSeconds(60);
@@ -40,10 +76,37 @@ internal static class Program
     private static readonly object ConsoleLock = new();
     private static TaskCompletionSource<string> _disconnectSignal = CreateSignal();
     private static SlaveAgent? _activeAgent;
-    private static bool _autoStart;
     private static bool _resumeUpgrade;
     private static string? _lastDiscoverySummary;
     private static string _accessKey = string.Empty;
+
+    /// <summary>启动参数里指定的主机已经连不上：之后一律走扫描流程，不再重试该地址。</summary>
+    private static bool _masterFallback;
+
+    /// <summary>
+    /// 当前使用的接收目录。启动参数未指定时为空，连接后由主站下发；
+    /// 主站下发或回退到本地 tmp 后都会更新到这里，重连时沿用。
+    /// </summary>
+    private static string _targetDirectory = string.Empty;
+
+    /// <summary>启动参数解析结果。</summary>
+    private sealed class StartupOptions
+    {
+        /// <summary>工作目录（接收目录）；为空表示由主站指定。</summary>
+        public string WorkingDirectory { get; set; } = string.Empty;
+
+        /// <summary>指定的主机地址；为空表示不指定，直接扫描主站。</summary>
+        public string MasterHost { get; set; } = string.Empty;
+
+        /// <summary>指定的主机端口；0 表示使用默认端口。</summary>
+        public int MasterPort { get; set; }
+
+        /// <summary>拖到 exe 上启动而待上传的文件/文件夹。</summary>
+        public List<string> UploadPaths { get; } = new();
+
+        /// <summary>是否只注册计划任务而不启动从站。</summary>
+        public bool RegisterScheduledTask { get; set; }
+    }
 
     /// <summary>升级重启恢复信息；只在 --resume-upgrade 时读取一次，读取后立即删除。</summary>
     private sealed class UpgradeResumeState
@@ -61,22 +124,27 @@ internal static class Program
         public DateTime SavedAtUtc { get; set; }
     }
 
-    /// <summary>读取 --access-key 参数；未提供时返回空字符串（不校验）。</summary>
+    /// <summary>读取 access-key 参数；未提供时返回空字符串（不校验）。</summary>
     private static string ReadAccessKeyArgument(string[] args)
     {
         for (var i = 0; i < args.Length; i++)
         {
-            if (!args[i].Equals(AccessKeyArgument, StringComparison.OrdinalIgnoreCase))
+            if (!IsOption(args[i], AccessKeyArgument, out var inline))
             {
                 continue;
             }
 
-            if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            if (inline is not null)
+            {
+                return inline;
+            }
+
+            if (i + 1 < args.Length && !IsOptionToken(args[i + 1]))
             {
                 return args[i + 1];
             }
 
-            Write($"参数 {AccessKeyArgument} 缺少密钥值。");
+            Write($"参数 {OptionDisplay(AccessKeyArgument)} 缺少密钥值。");
             return string.Empty;
         }
 
@@ -84,14 +152,19 @@ internal static class Program
     }
 
     /// <summary>
-    /// 取出命令行里待上传的文件/文件夹路径。
-    ///
-    /// 控制台从站没有窗口可供拖放，因此用"把文件拖到 exe 上启动"作为拖放入口：
-    /// 资源管理器会把被拖入的路径作为启动参数传进来。
+    /// 解析具名启动参数：
+    ///   dir &lt;路径&gt;    工作目录（接收目录），未指定时由主站下发；
+    ///   host &lt;地址&gt;   主站 IP 或域名（可带 :端口）；
+    ///   port &lt;端口&gt;   主站 TCP 端口，默认 5177；
+    ///   reg              把自身注册为计划任务开机启动（管理员为 SYSTEM 方式）。
+    /// 参数名接受 --、-、/ 三种前导符或不带前导符，值可用空格或 = 分隔；-- 之后按位置参数处理。
+    /// 无参启动时全部留空，行为保持不变：后台扫描并连接第一个主站。
+    /// 拖到 exe 上启动的文件/文件夹按位置参数识别为待上传项。
     /// </summary>
-    private static List<string> ReadDropPaths(string[] args)
+    private static StartupOptions ParseStartupOptions(string[] args)
     {
-        var result = new List<string>();
+        var options = new StartupOptions();
+        var positional = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -101,10 +174,24 @@ internal static class Program
                 continue;
             }
 
-            if (arg.StartsWith("--", StringComparison.Ordinal))
+            // 通用的结束标记：之后的令牌一律作为位置参数（拖入的文件路径等）。
+            if (IsEndOfOptions(arg))
             {
-                // 带值的参数（--access-key <密钥>）要连同它的值一起跳过。
-                if (arg.Equals(AccessKeyArgument, StringComparison.OrdinalIgnoreCase))
+                for (var j = i + 1; j < args.Length; j++)
+                {
+                    if (!string.IsNullOrWhiteSpace(args[j]))
+                    {
+                        positional.Add(args[j].Trim());
+                    }
+                }
+
+                break;
+            }
+
+            if (IsOption(arg, AccessKeyArgument, out var accessKeyValue))
+            {
+                // 值由 Main 单独读取，这里跳过同行/下一令牌，以免被当成位置参数。
+                if (accessKeyValue is null && i + 1 < args.Length && !IsOptionToken(args[i + 1]))
                 {
                     i++;
                 }
@@ -112,57 +199,279 @@ internal static class Program
                 continue;
             }
 
-            string full;
-            try
+            if (IsOption(arg, UploadArgument, out var uploadValue))
             {
-                full = Path.GetFullPath(arg.Trim());
+                if (uploadValue is null && i + 1 < args.Length && !IsOptionToken(args[i + 1]))
+                {
+                    uploadValue = args[i + 1];
+                    i++;
+                }
+
+                if (uploadValue is not null)
+                {
+                    AddUploadPath(options, uploadValue);
+                }
+                else
+                {
+                    Write($"参数 {OptionDisplay(UploadArgument)} 缺少路径。");
+                }
+
+                continue;
             }
-            catch
+
+            if (IsOption(arg, AutoArgument, out _))
+            {
+                Write($"参数 {OptionDisplay(AutoArgument)} 已废弃，当前启动方式默认即为无人值守模式。");
+                continue;
+            }
+
+            if (IsOption(arg, ResumeArgument, out _) || IsOption(arg, AdminArgument, out _))
             {
                 continue;
             }
 
-            if (File.Exists(full) || Directory.Exists(full))
+            // 具名参数：dir / host / port / reg，前导符 --、-、/ 均可，也可不带。
+            if (TryNamedValue(args, ref i, arg, DirArgument, out var dirValue))
             {
-                result.Add(full);
+                options.WorkingDirectory = dirValue;
+                continue;
             }
+
+            if (TryNamedValue(args, ref i, arg, HostArgument, out var hostValue))
+            {
+                var (host, port) = SplitHostPort(hostValue.Trim().Trim('"'));
+                options.MasterHost = host;
+                if (port > 0)
+                {
+                    options.MasterPort = port;
+                }
+
+                continue;
+            }
+
+            if (TryNamedValue(args, ref i, arg, PortArgument, out var portValue))
+            {
+                if (int.TryParse(portValue.Trim(), out var parsedPort) && parsedPort is > 0 and <= 65535)
+                {
+                    options.MasterPort = parsedPort;
+                }
+                else
+                {
+                    Write($"参数 {PortArgument} 的值无效：{portValue}");
+                }
+
+                continue;
+            }
+
+            if (IsOption(arg, RegArgument, out _))
+            {
+                options.RegisterScheduledTask = true;
+                continue;
+            }
+
+            positional.Add(arg.Trim());
         }
 
-        return result;
+        // 拖到 exe 上启动的文件/文件夹：作为待上传项，具名参数不再从位置推断。
+        foreach (var arg in positional)
+        {
+            if (IsExistingPath(arg))
+            {
+                AddUploadPath(options, arg);
+                continue;
+            }
+
+            Write($"无法识别的参数，已忽略：{arg}（启动参数请使用 dir / host / port，可带 --、-、/ 前导符）");
+        }
+
+        if (options.MasterPort > 0 && options.MasterHost.Length == 0)
+        {
+            Write($"只给了端口 {options.MasterPort} 而没有主机地址，已忽略端口，改为自动扫描主站。");
+            options.MasterPort = 0;
+        }
+
+        return options;
     }
+
+    /// <summary>
+    /// 识别具名参数并取出值。支持 --name value、-name value、/name value、name value，
+    /// 以及带 = 的同名写法。值来自下一令牌时推进 i，且不会把下一个参数误当值。
+    /// </summary>
+    private static bool TryNamedValue(string[] args, ref int i, string arg, string name, out string value)
+    {
+        value = string.Empty;
+        if (!IsOption(arg, name, out var inline))
+        {
+            return false;
+        }
+
+        if (inline is not null)
+        {
+            value = inline;
+            return true;
+        }
+
+        if (i + 1 < args.Length && !IsOptionToken(args[i + 1]))
+        {
+            value = args[i + 1];
+            i++;
+            return true;
+        }
+
+        Write($"参数 {OptionDisplay(name)} 缺少值。");
+        return true;
+    }
+
+    /// <summary>
+    /// 去掉一个（且仅一个）参数前导符 -- / - / /，再按 = 拆分参数名与同行值。
+    /// 不带前导符的写法保持兼容；---name、//name 这类多前导符不会被误认成参数。
+    /// </summary>
+    private static bool TryGetOptionKey(string arg, out string key, out string? inlineValue)
+    {
+        key = string.Empty;
+        inlineValue = null;
+        if (string.IsNullOrWhiteSpace(arg))
+        {
+            return false;
+        }
+
+        var token = arg.Trim();
+        if (token.StartsWith(LongOptionPrefix, StringComparison.Ordinal))
+        {
+            token = token[LongOptionPrefix.Length..];
+        }
+        else if (token.StartsWith(ShortOptionPrefix, StringComparison.Ordinal) ||
+                 token.StartsWith(SlashOptionPrefix, StringComparison.Ordinal))
+        {
+            token = token[1..];
+        }
+
+        if (token.Length == 0)
+        {
+            return false;
+        }
+
+        var equals = token.IndexOf('=');
+        key = equals >= 0 ? token[..equals] : token;
+        if (equals >= 0)
+        {
+            inlineValue = token[(equals + 1)..];
+        }
+
+        return true;
+    }
+
+    /// <summary>判断令牌是否是指定的参数，并取出等号后的值（没有等号时为 null）。</summary>
+    private static bool IsOption(string arg, string name, out string? inlineValue)
+    {
+        inlineValue = null;
+        if (!TryGetOptionKey(arg, out var key, out var inline) ||
+            !key.Equals(name, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        inlineValue = inline;
+        return true;
+    }
+
+    /// <summary>令牌是否是已知参数或 -- 终止符（用于判断它后面的令牌是不是该参数的值）。</summary>
+    private static bool IsOptionToken(string arg)
+        => IsEndOfOptions(arg) ||
+           (TryGetOptionKey(arg, out var key, out _) && OptionNames.Contains(key));
+
+    /// <summary>-- 单独出现表示其后都是位置参数。</summary>
+    private static bool IsEndOfOptions(string arg) => arg == LongOptionPrefix;
+
+    private static bool HasOptionPrefix(string arg)
+        => arg.StartsWith(LongOptionPrefix, StringComparison.Ordinal) ||
+           arg.StartsWith(ShortOptionPrefix, StringComparison.Ordinal) ||
+           arg.StartsWith(SlashOptionPrefix, StringComparison.Ordinal);
+
+    /// <summary>帮助参数：help / ? 可带任意前导符（help 也可不带），h 必须带前导符。</summary>
+    private static bool IsHelpArgument(string arg)
+        => IsOption(arg, HelpArgument, out _) ||
+           (HasOptionPrefix(arg) &&
+            (IsOption(arg, HelpQuestionArgument, out _) || IsOption(arg, HelpShortArgument, out _)));
+
+    /// <summary>提示文案里统一使用 -- 作为示例前导符。</summary>
+    private static string OptionDisplay(string name) => $"{LongOptionPrefix}{name}";
+
+    /// <summary>拆分主机与端口；主机部分不含端口时端口为 0。</summary>
+    private static (string Host, int Port) SplitHostPort(string text)
+    {
+        var index = text.LastIndexOf(':');
+        if (index > 0 && index < text.Length - 1 && IsPortNumber(text[(index + 1)..]))
+        {
+            return (text[..index], int.Parse(text[(index + 1)..]));
+        }
+
+        return (text, 0);
+    }
+
+    /// <summary>把待上传路径记入启动参数（转绝对路径；路径不存在时忽略）。</summary>
+    private static void AddUploadPath(StartupOptions options, string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path.Trim().Trim('"'));
+            if (File.Exists(full) || Directory.Exists(full))
+            {
+                options.UploadPaths.Add(full);
+                return;
+            }
+        }
+        catch
+        {
+            // 路径非法时忽略。
+        }
+
+        Write($"路径不存在，已忽略：{path}");
+    }
+
+    /// <summary>路径是否指向已存在的文件或文件夹。</summary>
+    private static bool IsExistingPath(string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path);
+            return File.Exists(full) || Directory.Exists(full);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>是否是合法端口号。</summary>
+    private static bool IsPortNumber(string text)
+        => int.TryParse(text, out var port) && port is > 0 and <= 65535;
 
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
+        // 帮助参数优先处理：不触发任何副作用（不提权、不注册、不连接主站）。
+        if (args.Any(IsHelpArgument))
+        {
+            ShowHelp();
+            return 0;
+        }
+
         // 远程桌面：尽早启用 Per-Monitor DPI 感知，否则采集到的画面会被降采样。
         RdScreenCapture.EnsureDpiAwareness();
 
-        _autoStart = args.Any(arg => arg.Equals("--auto", StringComparison.OrdinalIgnoreCase));
-        _resumeUpgrade = args.Any(arg => arg.Equals(ResumeArgument, StringComparison.OrdinalIgnoreCase));
-        if (_resumeUpgrade)
-        {
-            // 升级重启属于无人值守恢复：跳过全部输入，直接重连升级前的主站。
-            _autoStart = true;
-        }
+        _resumeUpgrade = args.Any(arg => IsOption(arg, ResumeArgument, out _));
 
-        // --access-key <密钥>：主站设置了访问密钥时必须提供，否则连接会被拒绝。
+        // access-key <密钥>：主站设置了访问密钥时必须提供，否则连接会被拒绝。
         _accessKey = ReadAccessKeyArgument(args);
 
-        // 拖到 exe 上启动时，被拖入的路径会作为启动参数传进来：连上主站后上传给主站。
-        var dropPaths = ReadDropPaths(args);
-        if (dropPaths.Count > 0)
-        {
-            Write($"检测到拖入的 {dropPaths.Count} 个项目，连接主站后将上传：");
-            foreach (var path in dropPaths)
-            {
-                Write($"  {path}");
-            }
-        }
+        // 启动参数：工作目录 / 主机地址 / 主机端口，外加拖到 exe 上启动的待上传路径。
+        var options = ParseStartupOptions(args);
 
-        // --admin：以管理员权限运行。脚本由本进程派生的 cmd.exe 执行，会继承本进程的访问令牌，
+        // admin：以管理员权限运行。脚本由本进程派生的 cmd.exe 执行，会继承本进程的访问令牌，
         // 因此从站提权后主站下发的脚本即拥有管理员权限。已是管理员时直接继续运行。
-        if (args.Any(arg => arg.Equals(AdminArgument, StringComparison.OrdinalIgnoreCase)) &&
+        if (args.Any(arg => IsOption(arg, AdminArgument, out _)) &&
             !IdentityHelper.IsAdministrator)
         {
             Write("正在请求管理员权限（请在 UAC 弹窗中允许）…");
@@ -172,6 +481,15 @@ internal static class Program
             }
 
             Write("未能取得管理员权限，将以当前权限继续运行；主站下发的脚本也不会拥有管理员权限。");
+        }
+
+        // reg：只做开机自启动登记，随后退出；管理员权限注册为 SYSTEM 方式，否则注册为当前用户方式。
+        // 放在 admin 提权之后：带 admin reg 时会在提权后的进程里注册 SYSTEM 任务。
+        if (options.RegisterScheduledTask)
+        {
+            var ok = RegisterScheduledTask(args, out var message);
+            Write(ok ? message : $"注册计划任务失败：{message}");
+            return ok ? 0 : 1;
         }
 
         // 清理上次运行残留在 exe 目录 tmp 下的过期临时文件。
@@ -187,16 +505,21 @@ internal static class Program
         };
 
         WriteBanner();
+        WriteUsage();
 
-        if (!_autoStart)
-        {
-            WriteUsage();
-        }
-
-        var targetDirectory = _autoStart ? string.Empty : PromptTargetDirectory();
+        _targetDirectory = ResolveWorkingDirectory(options.WorkingDirectory);
         var clientName = Environment.MachineName;
         Console.WriteLine($"本机名称：{clientName}");
         Console.WriteLine();
+
+        if (options.UploadPaths.Count > 0)
+        {
+            Write($"检测到拖入的 {options.UploadPaths.Count} 个项目，连接主站后将上传：");
+            foreach (var path in options.UploadPaths)
+            {
+                Write($"  {path}");
+            }
+        }
 
         MasterBeacon? lastBeacon = null;
         if (_resumeUpgrade)
@@ -204,7 +527,7 @@ internal static class Program
             lastBeacon = TryLoadUpgradeResume(out var savedTargetDirectory);
             if (!string.IsNullOrWhiteSpace(savedTargetDirectory))
             {
-                targetDirectory = savedTargetDirectory;
+                _targetDirectory = savedTargetDirectory;
             }
 
             if (lastBeacon is not null)
@@ -232,7 +555,7 @@ internal static class Program
                     var ranked = await RankMastersAsync(new[] { lastBeacon }).ConfigureAwait(false);
                     var target = ranked.FirstOrDefault(c => c.CanConnect)?.Beacon ?? lastBeacon;
                     Write($"正在重连 {target.Host}:{target.Port}…");
-                    if (await TryConnectAsync(target, clientName, targetDirectory, log).ConfigureAwait(false))
+                    if (await TryConnectAsync(target, clientName, log).ConfigureAwait(false))
                     {
                         beacon = target;
                         reconnectFailures = 0;
@@ -240,10 +563,17 @@ internal static class Program
                     }
 
                     reconnectFailures++;
-                    if (_resumeUpgrade && reconnectFailures >= ResumeMaxFailures)
+                    if (reconnectFailures >= MaxReconnectFallbackFailures)
                     {
-                        Write($"升级后连续 {ResumeMaxFailures} 次重连失败，转入自动扫描主站…");
+                        Write($"连续 {MaxReconnectFallbackFailures} 次重连失败，转入自动扫描主站…");
                         _resumeUpgrade = false;
+
+                        // 指定的主机连不上：之后一律走扫描流程，不再重试该地址。
+                        if (options.MasterHost.Length > 0)
+                        {
+                            _masterFallback = true;
+                        }
+
                         lastBeacon = null;
                         break;
                     }
@@ -259,15 +589,23 @@ internal static class Program
             }
             else
             {
-                var selected = await SelectMasterAsync(log).ConfigureAwait(false);
+                var selected = await SelectMasterAsync(log, options).ConfigureAwait(false);
                 if (selected is null)
                 {
                     continue;
                 }
 
-                if (!await TryConnectAsync(selected, clientName, targetDirectory, log).ConfigureAwait(false))
+                if (!await TryConnectAsync(selected, clientName, log).ConfigureAwait(false))
                 {
                     Write("连接失败，重新进入主站选择流程…");
+
+                    // 指定的主机连不上：不再重试该地址，后续一律走扫描流程。
+                    if (options.MasterHost.Length > 0)
+                    {
+                        _masterFallback = true;
+                        Write($"指定的主机 {options.MasterHost} 无法连接，已切换为自动扫描主站。");
+                    }
+
                     continue;
                 }
 
@@ -276,16 +614,16 @@ internal static class Program
 
             // 拖放入口：把文件/文件夹拖到 exe 上启动时，路径会作为参数传进来，
             // 连上主站后立即把它们传过去。
-            if (dropPaths.Count > 0 && _activeAgent is { IsConnected: true } agent)
+            if (options.UploadPaths.Count > 0 && _activeAgent is { IsConnected: true } agent)
             {
-                Write($"正在向主站传送拖入的 {dropPaths.Count} 个项目…");
+                Write($"正在向主站传送拖入的 {options.UploadPaths.Count} 个项目…");
                 var (accepted, message) = await agent
-                    .UploadDroppedFilesAsync(dropPaths, -1, -1)
+                    .UploadDroppedFilesAsync(options.UploadPaths, -1, -1)
                     .ConfigureAwait(false);
                 Write(accepted ? $"拖放上传完成：{message}" : $"拖放上传未完成：{message}");
 
                 // 只传一次：重连时不重复上传同一批文件。
-                dropPaths.Clear();
+                options.UploadPaths.Clear();
             }
 
             var reason = await WaitDisconnectedAsync().ConfigureAwait(false);
@@ -293,24 +631,9 @@ internal static class Program
 
             if (_activeAgent is { WasKicked: true })
             {
-                if (_autoStart)
-                {
-                    // 静默模式无人值守：不等待人工确认，稍后自动重新扫描主站。
-                    Write($"已被主站移出分发列表，{ReScanDelayAfterKick.TotalSeconds:0} 秒后重新扫描主站…");
-                    await Task.Delay(ReScanDelayAfterKick).ConfigureAwait(false);
-                    lastBeacon = null;
-                    continue;
-                }
-
-                // 与图形界面的从站一致：被主站剔除后暂停自动重连，等待人工确认。
-                Write("已被主站移出分发列表，暂停自动重连。按回车重新进入主站选择流程（Ctrl+C 退出）…");
-
-                if (Console.ReadLine() is null)
-                {
-                    // 标准输入已关闭（EOF/重定向）：无法继续交互，干净退出。
-                    return 0;
-                }
-
+                // 无人值守：被主站剔除后稍后自动重新扫描主站，不等待人工确认。
+                Write($"已被主站移出分发列表，{ReScanDelayAfterKick.TotalSeconds:0} 秒后重新扫描主站…");
+                await Task.Delay(ReScanDelayAfterKick).ConfigureAwait(false);
                 lastBeacon = null;
                 continue;
             }
@@ -329,15 +652,198 @@ internal static class Program
         Console.WriteLine();
     }
 
-    /// <summary>交互模式启动时的用法提示。</summary>
+    /// <summary>用法提示：无参即服务化运行，带参使用具名参数。</summary>
     private static void WriteUsage()
     {
-        Console.WriteLine("用法：FileDistribution.SlaveConsole [--auto] [--admin] [文件或文件夹…]");
-        Console.WriteLine("  --auto  静默启动：跳过全部人工输入，自动连接扫描到的第一个主站；");
-        Console.WriteLine("          接收目录以主站下发的为准，主站未下发时使用程序目录下的 tmp。");
-        Console.WriteLine("  --admin 以管理员权限启动（弹出 UAC）；主站下发的脚本随之以管理员权限执行。");
+        Console.WriteLine("用法：FileDistribution.SlaveConsole [具名参数] [选项] [文件或文件夹…]");
+        Console.WriteLine("  dir <路径>    接收目录；未指定时由主站下发，主站也未指定则用程序目录下的 tmp。");
+        Console.WriteLine("  host <地址>   主站 IP 或域名（可带 :端口）；连不上时自动改为扫描并连接第一个主站。");
+        Console.WriteLine("  port <端口>   主站 TCP 端口，默认 5177。");
+        Console.WriteLine("  reg           把自身注册为计划任务开机启动后立即退出；管理员权限注册为 SYSTEM 方式，");
+        Console.WriteLine("                否则注册为当前用户方式。注册时会带上本次的 dir/host/port 参数。");
+        Console.WriteLine("  upload <路径>    指定要上传到主站的文件/文件夹（可重复使用）。");
+        Console.WriteLine("  access-key <密钥>  主站设置了访问密钥时必须提供。");
+        Console.WriteLine("  admin 以管理员权限启动（弹出 UAC）；主站下发的脚本随之以管理员权限执行。");
         Console.WriteLine("  文件…  把文件或文件夹拖到本 exe 上启动即可，连接主站后自动上传。");
+        Console.WriteLine("  说明：参数名可带 --、-、/ 前导符（如 --dir、-dir、/dir），也可不带；值可用空格或 = 分隔；");
+        Console.WriteLine("        无参启动时全程无人交互，后台扫描并连接第一个主站，可直接作为系统服务运行。");
+        Console.WriteLine($"        更多说明与示例：{OptionDisplay(HelpArgument)}（也支持 -h、/?）。");
         Console.WriteLine();
+    }
+
+    /// <summary>输出完整帮助：支持的参数、说明、示例。</summary>
+    private static void ShowHelp()
+    {
+        WriteBanner();
+        Console.WriteLine("目录分发工具 - 从站控制台：无人值守接收主站分发的文件与脚本。");
+        Console.WriteLine();
+        Console.WriteLine("用法：");
+        Console.WriteLine("  FileDistribution.SlaveConsole [具名参数] [选项] [文件或文件夹…]");
+        Console.WriteLine();
+        Console.WriteLine("无参启动（推荐用于服务化部署）：");
+        Console.WriteLine("  后台扫描局域网主站，连接第一个可连接的主站；接收目录以主站下发的为准，");
+        Console.WriteLine("  主站未下发时使用程序目录下的 tmp。全程无人交互，无需任何输入。");
+        Console.WriteLine();
+        Console.WriteLine("具名参数（前导符 --、-、/ 均可，也可不带；值可用空格或 = 分隔；-- 之后按位置参数处理）：");
+        Console.WriteLine("  dir <路径>       工作目录（接收目录）；不存在会自动创建。");
+        Console.WriteLine("                   未指定或无效时改由主站下发目录，主站也未指定则用程序目录 tmp。");
+        Console.WriteLine("  host <地址>      主站 IP 或域名，可写成 IP:端口；默认端口 5177。");
+        Console.WriteLine("                   连不上时自动回退为扫描并连接第一个可连接主站。");
+        Console.WriteLine("  port <端口>      主站 TCP 端口（1-65535），需与 host 一起使用。");
+        Console.WriteLine("  reg              把自身注册为计划任务开机启动后立即退出，不启动从站。");
+        Console.WriteLine("                   管理员权限：SYSTEM 账户、系统启动时运行（无需登录）；");
+        Console.WriteLine("                   普通权限：当前用户、登录时运行。");
+        Console.WriteLine("                   任务命令会带上本次的 dir/host/port 与 access-key，");
+        Console.WriteLine("                   但不带 reg 本身，避免开机时再次注册。");
+        Console.WriteLine();
+        Console.WriteLine("其它选项：");
+        Console.WriteLine("  upload <路径>      显式指定待上传的文件/文件夹，可重复使用（前导符同样支持 -、/）。");
+        Console.WriteLine("  access-key <密钥>  主站设置了访问密钥时必须提供。");
+        Console.WriteLine("  admin              请求 UAC 提权后以管理员身份运行；与 reg 组合可注册 SYSTEM 任务。");
+        Console.WriteLine("  auto               已废弃（保留兼容）：现在默认即为无人值守模式。");
+        Console.WriteLine("  resume-upgrade     升级重启内部参数，由升级程序自动传入，一般无需手动指定。");
+        Console.WriteLine("  --help /help -help help -h /h -? /?  显示本帮助并退出（大小写不敏感）。");
+        Console.WriteLine();
+        Console.WriteLine("位置参数（没有参数名的项）：");
+        Console.WriteLine("  已存在的文件或文件夹视为待上传项，连接主站后自动上传；");
+        Console.WriteLine("  把文件拖到本 exe 上启动即走此方式。");
+        Console.WriteLine();
+        Console.WriteLine("示例：");
+        Console.WriteLine("  1) 无参启动，后台扫描并连接第一个主站：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe");
+        Console.WriteLine("  2) 指定工作目录 + 主站地址 + 端口：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe dir D:\\work host 192.168.1.10 port 5177");
+        Console.WriteLine("  3) 等价写法（-- 前导符 + = 分隔，或 - / / 前导符 + 空格）：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe --dir=D:\\work --host=192.168.1.10 --port=5177");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe -dir D:\\work /host 192.168.1.10 -port 5177");
+        Console.WriteLine("  4) 只指定主机，目录由主站下发：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe /host master.local");
+        Console.WriteLine("  5) 注册为开机自启动（管理员权限时为 SYSTEM 方式）：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe -admin reg dir D:\\work host 192.168.1.10");
+        Console.WriteLine("  6) 启动并上传拖入的文件：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe D:\\a.txt D:\\report.pdf");
+        Console.WriteLine("  7) 主站启用了访问密钥：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe /access-key mysecret dir D:\\work");
+        Console.WriteLine();
+        Console.WriteLine("更多说明见 README.md。");
+        Console.WriteLine();
+    }
+
+    /// <summary>
+    /// 把自身注册为计划任务开机启动。
+    /// 管理员权限：SYSTEM 账户、系统启动时运行（无需登录，等价于系统服务方式）；
+    /// 普通权限：当前用户、登录时运行（LIMITED，不请求提升）。
+    /// 任务命令保留本次的 dir/host/port 参数（去掉 reg 本身，避免任务启动时再次注册）。
+    /// </summary>
+    private static bool RegisterScheduledTask(string[] args, out string message)
+    {
+        message = string.Empty;
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            message = "无法获取当前程序路径。";
+            return false;
+        }
+
+        var system = IdentityHelper.IsAdministrator;
+        var schtasksArguments = BuildScheduledTaskArguments(exePath, args, system);
+        return RunSchtasks(schtasksArguments, out message);
+    }
+
+    /// <summary>构造 schtasks /Create 的命令行；单独抽出便于验证。</summary>
+    private static string BuildScheduledTaskArguments(string exePath, string[] args, bool system)
+    {
+        // 去掉 reg 参数本身；admin 保留无副作用（SYSTEM/普通用户任务都不需要 UAC），但去掉更清晰。
+        var passthrough = new List<string>();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.IsNullOrWhiteSpace(arg))
+            {
+                continue;
+            }
+
+            if (IsOption(arg, RegArgument, out _) || IsOption(arg, AdminArgument, out _))
+            {
+                continue;
+            }
+
+            if (IsOption(arg, AccessKeyArgument, out var inline))
+            {
+                // 访问密钥的值要原样带上，否则任务连不上有密钥的主站。
+                passthrough.Add(arg);
+                if (inline is null && i + 1 < args.Length && !IsOptionToken(args[i + 1]))
+                {
+                    passthrough.Add(args[i + 1]);
+                    i++;
+                }
+
+                continue;
+            }
+
+            passthrough.Add(arg);
+        }
+
+        // 与 AutoStartHelper 一致：/TR 的值用引号包住，其中的 exe 路径用 \" 转义。
+        // 进程参数被 Windows 解析后，schtasks 收到的 /TR 值为 "<exe>" <args>。
+        var inner = $"\\\"{exePath}\\\"";
+        if (passthrough.Count > 0)
+        {
+            inner += " " + string.Join(" ", passthrough.Select(QuoteTaskArgument));
+        }
+
+        var tr = $"/TR \"{inner}\"";
+        var schedule = system
+            ? "/SC ONSTART /RU SYSTEM /RL HIGHEST"
+            : "/SC ONLOGON /RL LIMITED /IT";
+        return $"/Create /TN \"{ScheduledTaskName}\" {tr} {schedule} /F";
+    }
+
+    /// <summary>计划任务 /TR 里的参数：含空格时用引号包住。</summary>
+    private static string QuoteTaskArgument(string arg)
+        => arg.Any(char.IsWhiteSpace) ? $"\"{arg}\"" : arg;
+
+    private static bool RunSchtasks(string arguments, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo("schtasks.exe")
+            {
+                Arguments = arguments,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+            if (process is null)
+            {
+                error = "无法启动 schtasks.exe。";
+                return false;
+            }
+
+            var output = process.StandardOutput.ReadToEnd();
+            var errors = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+
+            if (process.ExitCode == 0)
+            {
+                return true;
+            }
+
+            error = string.IsNullOrWhiteSpace(errors) ? output.Trim() : errors.Trim();
+            if (string.IsNullOrWhiteSpace(error))
+            {
+                error = $"schtasks.exe 退出码 {process.ExitCode}。";
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
     }
 
     private static void Write(string message)
@@ -355,72 +861,125 @@ internal static class Program
         => await _disconnectSignal.Task.ConfigureAwait(false);
 
     /// <summary>
-    /// 请求输入接收目录：留空或输入无效时不强制重问，返回空字符串——
-    /// 连接主站后以主站下发的默认接收目录为准；主站也未指定时自动回退到 exe 目录下的 tmp 临时目录。
+    /// 解析启动参数里指定的工作目录：
+    /// 未指定返回空字符串（连接后以主站下发的目录为准）；
+    /// 指定但无效或无法创建时同样回退为空，由主站决定接收目录。
     /// </summary>
-    private static string PromptTargetDirectory()
+    private static string ResolveWorkingDirectory(string? workingDirectory)
     {
-        Console.Write("请输入接收目录（直接回车 = 以主站默认接收目录为准）：");
-        var input = Console.ReadLine()?.Trim();
-
-        if (string.IsNullOrWhiteSpace(input))
+        if (string.IsNullOrWhiteSpace(workingDirectory))
         {
-            Console.WriteLine("未指定接收目录，连接后将采用主站下发的默认接收目录。");
-            Console.WriteLine();
             return string.Empty;
         }
 
         try
         {
-            var invalid = DirectoryInstaller.ValidateTargetDirectory(input);
+            var invalid = DirectoryInstaller.ValidateTargetDirectory(workingDirectory);
             if (invalid is not null)
             {
-                Console.WriteLine($"目录无效（{invalid}），连接后将采用主站下发的默认接收目录。");
-                Console.WriteLine();
+                Write($"接收目录无效（{invalid}），连接后将采用主站下发的接收目录。");
                 return string.Empty;
             }
 
-            Directory.CreateDirectory(input);
-            Console.WriteLine($"接收目录：{PathHelper.NormalizeDirectory(input)}");
-            Console.WriteLine();
-            return PathHelper.NormalizeDirectory(input);
+            var full = PathHelper.NormalizeDirectory(workingDirectory);
+            Directory.CreateDirectory(full);
+            Write($"接收目录：{full}");
+            return full;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"无法使用该目录（{ex.Message}），连接后将采用主站下发的默认接收目录。");
-            Console.WriteLine();
+            Write($"无法使用该接收目录（{ex.Message}），连接后将采用主站下发的接收目录。");
             return string.Empty;
         }
     }
 
     /// <summary>
-    /// 主站选择流程：静默模式直接自动扫描连第一个；
-    /// 交互模式先请求输入 IP（为空或不可达则自动扫描），
-    /// 扫描到 1 个自动连接，多个倒计时 20 秒人工选择，超时连第一个。
+    /// 主站选择流程（全程无人交互）：
+    /// 启动参数指定了主机就优先连它，指定的主机/端口连不上时回退到扫描流程；
+    /// 未指定主机时直接扫描并连接第一个扫描到的主站。
     /// </summary>
-    private static async Task<MasterBeacon?> SelectMasterAsync(LogService log)
+    private static async Task<MasterBeacon?> SelectMasterAsync(LogService log, StartupOptions options)
     {
-        if (_autoStart)
+        if (!_masterFallback && options.MasterHost.Length > 0)
         {
-            return await AutoPickFirstMasterAsync(log).ConfigureAwait(false);
-        }
-
-        Console.Write("请输入主站 IP（IP 或 IP:TCP端口，直接回车自动扫描）：");
-        var input = Console.ReadLine()?.Trim();
-        Console.WriteLine();
-
-        if (!string.IsNullOrWhiteSpace(input))
-        {
-            var beacon = await ResolveManualInputAsync(input, log).ConfigureAwait(false);
+            var beacon = await ResolveMasterHostAsync(options.MasterHost, options.MasterPort, log).ConfigureAwait(false);
             if (beacon is not null)
             {
                 return beacon;
             }
 
-            Write("输入的地址不可达，转入自动扫描…");
+            _masterFallback = true;
+            Write("指定的主机或端口无法连接，转入自动扫描主站…");
         }
 
-        return await ScanAndPickAsync(log).ConfigureAwait(false);
+        return await AutoPickFirstMasterAsync(log).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 解析并探测启动参数指定的主机地址：支持 IP 与域名，可带端口。
+    /// TCP 可达则优先用 UDP 发现应答补全主站信息；不可达返回 null（由调用方转入扫描）。
+    /// </summary>
+    private static async Task<MasterBeacon?> ResolveMasterHostAsync(string host, int port, LogService log)
+    {
+        var (hostName, hostPort) = SplitHostPort(host);
+        var tcpPort = port > 0 ? port : hostPort > 0 ? hostPort : DefaultTcpPort;
+
+        Write($"正在探测指定的主站 {hostName}:{tcpPort}…");
+        if (!await ProbeTcpAsync(hostName, tcpPort).ConfigureAwait(false))
+        {
+            Write($"{hostName}:{tcpPort} 不可达。");
+            return null;
+        }
+
+        // 域名先解析成 IPv4，再向发现端口要主站信息（拿到名字与真实端口）。
+        IPAddress? address = null;
+        if (IPAddress.TryParse(hostName, out var parsed))
+        {
+            address = parsed;
+        }
+        else
+        {
+            try
+            {
+                var addresses = await Dns.GetHostAddressesAsync(hostName).ConfigureAwait(false);
+                address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+            }
+            catch
+            {
+                address = null;
+            }
+        }
+
+        if (address is not null)
+        {
+            await using var discovery = new SlaveDiscoveryService();
+            var beacon = await discovery.ProbeDirectAsync(
+                new IPEndPoint(address, DefaultDiscoveryPort), DefaultDiscoveryPort, TimeSpan.FromSeconds(2))
+                .ConfigureAwait(false);
+
+            if (beacon is not null)
+            {
+                log.Success($"主站可达：{beacon.Name}（{beacon.Host}:{beacon.Port}）");
+
+                // 用户显式指定了端口时以用户为准，否则沿用主站应答的端口。
+                if (port > 0)
+                {
+                    beacon.Port = port;
+                }
+
+                return beacon;
+            }
+        }
+
+        // UDP 发现无应答但 TCP 可达时，直接用指定地址连接。
+        log.Success($"主站 TCP 可达：{hostName}:{tcpPort}（未收到发现应答，使用直连）");
+        return new MasterBeacon
+        {
+            Host = hostName,
+            Port = tcpPort,
+            Name = $"{hostName}:{tcpPort}",
+            LastSeen = DateTime.Now
+        };
     }
 
     /// <summary>静默模式主站选择：持续扫描，直接连接发现的第一个主站（无人工输入与倒计时）。</summary>
@@ -468,156 +1027,6 @@ internal static class Program
         }
     }
 
-    /// <summary>解析并探测手动输入的主站地址；不可达返回 null（由调用方转入扫描）。</summary>
-    private static async Task<MasterBeacon?> ResolveManualInputAsync(string input, LogService log)
-    {
-        var parts = input.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var host = parts[0];
-
-        var tcpPort = DefaultTcpPort;
-        if (parts.Length > 1 && (!int.TryParse(parts[1], out tcpPort) || tcpPort is <= 0 or > 65535))
-        {
-            Write($"端口无效：{parts[1]}，使用默认端口 {DefaultTcpPort}。");
-            tcpPort = DefaultTcpPort;
-        }
-
-        if (!IPAddress.TryParse(host, out var address))
-        {
-            Write($"IP 格式无效：{host}。");
-            return null;
-        }
-
-        Write($"正在探测 {host}:{tcpPort}…");
-        if (!await ProbeTcpAsync(host, tcpPort).ConfigureAwait(false))
-        {
-            Write($"{host}:{tcpPort} 不可达。");
-            return null;
-        }
-
-        await using var discovery = new SlaveDiscoveryService();
-        var beacon = await discovery.ProbeDirectAsync(
-            new IPEndPoint(address, DefaultDiscoveryPort), DefaultDiscoveryPort, TimeSpan.FromSeconds(2))
-            .ConfigureAwait(false);
-
-        if (beacon is not null)
-        {
-            log.Success($"主站可达：{beacon.Name}（{beacon.Host}:{beacon.Port}）");
-            return beacon;
-        }
-
-        // UDP 发现无应答但 TCP 可达时，直接用输入的地址连接。
-        log.Success($"主站 TCP 可达：{host}:{tcpPort}（未收到发现应答，使用直连）");
-        return new MasterBeacon
-        {
-            Host = host,
-            Port = tcpPort,
-            Name = $"{host}:{tcpPort}",
-            LastSeen = DateTime.Now
-        };
-    }
-
-    /// <summary>持续扫描直到发现主站；1 个自动选择，多个倒计时 20 秒人工选择。</summary>
-    private static async Task<MasterBeacon?> ScanAndPickAsync(LogService log)
-    {
-        var known = new Dictionary<string, MasterBeacon>(StringComparer.OrdinalIgnoreCase);
-        await using var discovery = new SlaveDiscoveryService();
-
-        discovery.MastersChanged += masters =>
-        {
-            lock (known)
-            {
-                foreach (var master in masters)
-                {
-                    known[$"{master.Host}:{master.Port}"] = master;
-                }
-            }
-        };
-
-        discovery.Start(DefaultDiscoveryPort, (int)ScanInterval.TotalSeconds);
-
-        while (true)
-        {
-            Write($"正在扫描局域网主站（UDP {DefaultDiscoveryPort}，每 {ScanInterval.TotalSeconds:0} 秒一轮）…");
-            await Task.Delay(ScanInterval + TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-
-            List<MasterBeacon> snapshot;
-            lock (known)
-            {
-                snapshot = known.Values.ToList();
-            }
-
-            // UDP 发现可能因多网卡产生同一主站的多条记录；先显示扫描结果，再优先选择 TCP/QUIC 可达的地址。
-            var ranked = await RankMastersAsync(snapshot).ConfigureAwait(false);
-            WriteDiscoverySummary(ranked);
-
-            var connectable = ranked.Where(c => c.CanConnect).Select(c => c.Beacon).ToList();
-            if (connectable.Count == 0)
-            {
-                continue;
-            }
-
-            if (connectable.Count == 1)
-            {
-                var only = connectable[0];
-                log.Success($"扫描到 1 个可用主站：{only.Name}（{only.Host}:{only.Port}），自动连接。");
-                return only;
-            }
-
-            var picked = await PickWithCountdownAsync(connectable).ConfigureAwait(false);
-            if (picked is not null)
-            {
-                log.Success($"已选择主站：{picked.Name}（{picked.Host}:{picked.Port}）。");
-                return picked;
-            }
-        }
-    }
-
-    /// <summary>多主站选择：20 秒倒计时内输入序号选择；超时自动选择第 1 个。</summary>
-    private static async Task<MasterBeacon?> PickWithCountdownAsync(IReadOnlyList<MasterBeacon> masters)
-    {
-        Console.WriteLine();
-        Console.WriteLine($"发现 {masters.Count} 个主站，请在 {ManualChoiceSeconds} 秒内输入序号选择（超时自动连接第 1 个）：");
-
-        // 标准输入被重定向（管道/计划任务启动）时 Console.KeyAvailable 会抛异常，直接自动选择第 1 个。
-        if (Console.IsInputRedirected)
-        {
-            Write("标准输入被重定向，无法人工选择，自动连接第 1 个主站。");
-            return masters[0];
-        }
-
-        for (var i = 0; i < masters.Count; i++)
-        {
-            var master = masters[i];
-            Console.WriteLine($"  [{i + 1}] {master.Name,-20} {master.Host}:{master.Port}");
-        }
-
-        for (var left = ManualChoiceSeconds; left > 0; left--)
-        {
-            Console.Write($"\r{left,2} 秒后自动选择 [1]…    ");
-            var secondStart = DateTime.UtcNow;
-            while ((DateTime.UtcNow - secondStart).TotalSeconds < 1)
-            {
-                if (Console.KeyAvailable)
-                {
-                    var key = Console.ReadKey(intercept: true);
-                    if (char.IsDigit(key.KeyChar))
-                    {
-                        var index = key.KeyChar - '1';
-                        if (index >= 0 && index < masters.Count)
-                        {
-                            Console.WriteLine();
-                            return masters[index];
-                        }
-                    }
-                }
-                await Task.Delay(100).ConfigureAwait(false);
-            }
-        }
-
-        Console.WriteLine();
-        Write("超时未选择，自动连接第 1 个主站。");
-        return masters[0];
-    }
 
     /// <summary>TCP 探测主站端口是否可达（2 秒超时）。</summary>
     private static async Task<bool> ProbeTcpAsync(string host, int port)
@@ -839,17 +1248,16 @@ internal static class Program
     }
 
     /// <summary>创建从站代理并连接主站；成功返回 true，失败打印原因返回 false。</summary>
-    private static async Task<bool> TryConnectAsync(MasterBeacon beacon, string clientName, string targetDirectory,
-        LogService log)
+    private static async Task<bool> TryConnectAsync(MasterBeacon beacon, string clientName, LogService log)
     {
         _disconnectSignal = CreateSignal();
 
         var agent = new SlaveAgent(log)
         {
-            TargetDirectory = targetDirectory,
+            TargetDirectory = _targetDirectory,
             ClientType = "console",
             AccessKey = _accessKey,
-            UpgradeRestartArguments = [ResumeArgument]
+            UpgradeRestartArguments = [OptionDisplay(ResumeArgument)]
         };
         _activeAgent = agent;
         agent.StageChanged += (stage, percent, detail) =>
@@ -857,7 +1265,11 @@ internal static class Program
         agent.JobCompleted += (success, message) =>
             Write(success ? $"分发完成：{message}" : $"分发失败：{message}");
         agent.TargetDirectoryChanged += path =>
-            Write($"主站已将接收目录设置为：{path}");
+        {
+            // 主站下发的目录要记下来：重连时沿用，避免又回到空目录状态。
+            _targetDirectory = path;
+            Write($"接收目录已切换为：{path}");
+        };
         agent.SlaveNameChanged += name =>
             Write($"主站已为本机指定名称：{name}");
         agent.UpgradeReady += newExe =>
@@ -883,7 +1295,7 @@ internal static class Program
 
         try
         {
-            await agent.ConnectAsync(beacon, clientName, targetDirectory).ConfigureAwait(false);
+            await agent.ConnectAsync(beacon, clientName, _targetDirectory).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -902,7 +1314,7 @@ internal static class Program
         Write(string.IsNullOrWhiteSpace(agent.SlaveName)
             ? "本机名称：尚未被主站命名（可在主站侧指定）"
             : $"本机名称：{agent.SlaveName}（由主站指定）");
-        SaveUpgradeResume(beacon, targetDirectory);
+        SaveUpgradeResume(beacon, _targetDirectory);
 
         // 未指定接收目录时，先给主站下发默认目录留出时间；主站也没有默认目录则回退到本地 tmp 临时目录。
         if (string.IsNullOrWhiteSpace(agent.TargetDirectory))
@@ -922,6 +1334,8 @@ internal static class Program
             }
         }
 
+        // 记下最终生效的接收目录（可能是主站下发的，也可能是回退的 tmp），重连时沿用。
+        _targetDirectory = agent.TargetDirectory;
         return true;
     }
 }

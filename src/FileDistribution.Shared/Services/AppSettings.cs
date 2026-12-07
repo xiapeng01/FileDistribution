@@ -25,6 +25,8 @@ public sealed class AppSettings : ObservableObject
 
     private RunRole _role = RunRole.Slave;
     private int _tcpPort = 5177;
+    private string _advertisedHost = string.Empty;
+    private bool _enableDiscovery = true;
     private int _discoveryPort = 5178;
     private int _remoteDesktopPort = RemoteDesktopPortAuto;
     private string _accessKey = string.Empty;
@@ -58,6 +60,23 @@ public sealed class AppSettings : ObservableObject
     {
         get => _tcpPort;
         set => SetProperty(ref _tcpPort, value);
+    }
+
+    /// <summary>
+    /// 主站：对外域名或主机名，写入 UDP 发现应答的 hosts，供从站优先直连。
+    /// 留空时只下发本机 IPv4 地址。
+    /// </summary>
+    public string AdvertisedHost
+    {
+        get => _advertisedHost;
+        set => SetProperty(ref _advertisedHost, value);
+    }
+
+    /// <summary>主站：是否响应从站的 UDP 发现扫描；关闭后从站只能靠手动地址直连。</summary>
+    public bool EnableDiscovery
+    {
+        get => _enableDiscovery;
+        set => SetProperty(ref _enableDiscovery, value);
     }
 
     public int DiscoveryPort
@@ -224,6 +243,8 @@ public sealed class AppSettings : ObservableObject
     {
         Role = Role,
         TcpPort = TcpPort,
+        AdvertisedHost = AdvertisedHost,
+        EnableDiscovery = EnableDiscovery,
         DiscoveryPort = DiscoveryPort,
         RemoteDesktopPort = RemoteDesktopPort,
         AccessKey = AccessKey,
@@ -252,6 +273,8 @@ public sealed class AppSettings : ObservableObject
     {
         Role = other.Role;
         TcpPort = other.TcpPort;
+        AdvertisedHost = other.AdvertisedHost;
+        EnableDiscovery = other.EnableDiscovery;
         DiscoveryPort = other.DiscoveryPort;
         RemoteDesktopPort = other.RemoteDesktopPort;
         AccessKey = other.AccessKey;

@@ -75,6 +75,12 @@ public sealed class MasterServer : IAsyncDisposable
     /// <summary>QUIC 证书指纹（经发现应答下发给从站做固定校验）。</summary>
     public string? QuicThumbprint { get; private set; }
 
+    /// <summary>对外域名或主机名，随发现应答下发给从站优先直连；为空时只下发本机 IPv4。</summary>
+    public string AdvertisedHost { get; set; } = string.Empty;
+
+    /// <summary>是否响应从站的 UDP 发现扫描；关闭后从站只能靠手动主站地址直连。</summary>
+    public bool EnableDiscovery { get; set; } = true;
+
     /// <summary>远程桌面画面通道实际监听的 UDP 端口；0 表示未启用。</summary>
     public int RemoteDesktopPort { get; private set; }
 
@@ -122,6 +128,27 @@ public sealed class MasterServer : IAsyncDisposable
         }
     }
 
+    /// <summary>发现应答里的连接地址：配置的域名优先，其余为本机 IPv4 地址。</summary>
+    private List<string> BuildAdvertisedHosts()
+    {
+        var hosts = new List<string>();
+        var advertised = AdvertisedHost.Trim();
+        if (advertised.Length > 0)
+        {
+            hosts.Add(advertised);
+        }
+
+        foreach (var ip in NetworkHelper.GetLocalIPv4Addresses())
+        {
+            if (!hosts.Any(h => string.Equals(h, ip, StringComparison.OrdinalIgnoreCase)))
+            {
+                hosts.Add(ip);
+            }
+        }
+
+        return hosts;
+    }
+
     public async Task StartAsync(int tcpPort, int discoveryPort, int remoteDesktopPort = AppSettings.RemoteDesktopPortDisabled)
     {
         if (IsRunning)
@@ -167,27 +194,34 @@ public sealed class MasterServer : IAsyncDisposable
             _log.Warn($"QUIC（UDP {tcpPort}）备用通道监听失败，仅使用 TCP：{ex.Message}");
         }
 
-        _beacon = new MasterBeaconResponder();
-        try
+        DiscoveryError = null;
+        if (!EnableDiscovery)
         {
-            _beacon.Start(discoveryPort, () => new BeaconMessage
-            {
-                MasterId = MasterId,
-                Name = Name,
-                Port = Port,
-                MachineName = Environment.MachineName,
-                Version = typeof(MasterServer).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
-                SlaveCount = SessionCount,
-                QuicPort = QuicEnabled ? Port : 0,
-                QuicThumbprint = QuicEnabled ? QuicThumbprint : null,
-                Hosts = NetworkHelper.GetLocalIPv4Addresses().ToList()
-            }, _cts.Token);
-            DiscoveryError = null;
+            _log.Info("UDP 发现已关闭，主站不响应从站的发现扫描；从站需通过手动主站地址直连。");
         }
-        catch (Exception ex)
+        else
         {
-            DiscoveryError = ex.Message;
-            _log.Warn($"UDP 发现端口 {discoveryPort} 不可用：{ex.Message}");
+            _beacon = new MasterBeaconResponder();
+            try
+            {
+                _beacon.Start(discoveryPort, () => new BeaconMessage
+                {
+                    MasterId = MasterId,
+                    Name = Name,
+                    Port = Port,
+                    MachineName = Environment.MachineName,
+                    Version = typeof(MasterServer).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
+                    SlaveCount = SessionCount,
+                    QuicPort = QuicEnabled ? Port : 0,
+                    QuicThumbprint = QuicEnabled ? QuicThumbprint : null,
+                    Hosts = BuildAdvertisedHosts()
+                }, _cts.Token);
+            }
+            catch (Exception ex)
+            {
+                DiscoveryError = ex.Message;
+                _log.Warn($"UDP 发现端口 {discoveryPort} 不可用：{ex.Message}");
+            }
         }
 
         // 远程桌面画面通道：独立的 UDP 端口。软失败——起不来只影响远程桌面功能，

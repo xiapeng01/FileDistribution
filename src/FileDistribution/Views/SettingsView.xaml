@@ -36,7 +36,9 @@
             <!-- 站点与网络 -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,14">
                 <StackPanel>
-                    <TextBlock Text="站点与网络" Style="{StaticResource SectionTitle}" Margin="0,0,0,12" />
+                    <TextBlock Text="站点与网络" Style="{StaticResource SectionTitle}" Margin="0,0,0,4" />
+                    <TextBlock Text="站点名称、访问密钥为两端共用参数；发现端口在主站启用发现或从站角色下显示，其余按当前角色显示。"
+                               Style="{StaticResource Caption}" Margin="0,0,0,12" TextWrapping="Wrap" />
 
                     <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
@@ -65,7 +67,31 @@
                                    Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0" />
                     </Grid>
 
-                    <Grid Margin="0,0,0,10">
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10"
+                                Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                        <CheckBox Content="启用发现" Style="{StaticResource ThemeCheckBox}"
+                                  IsChecked="{Binding EnableDiscovery}" VerticalAlignment="Center" FontSize="13" />
+                        <TextBlock Text="开启后主站响应从站的 UDP 发现扫描；关闭后从站只能通过手动主站地址直连。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowMasterDiscoverySettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="260" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="对外域名/主机名" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding AdvertisedHost, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Grid.Column="2" Text="写入发现应答供从站优先直连；留空则只下发本机 IPv4。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowMasterDiscoverySettings, Converter={StaticResource BoolToVisibility}}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="130" />
                             <ColumnDefinition Width="260" />
@@ -74,8 +100,24 @@
                         <TextBlock Text="发现端口 (UDP)" Foreground="#374151" VerticalAlignment="Center" />
                         <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
                                  Text="{Binding DiscoveryPortText, UpdateSourceTrigger=PropertyChanged}" />
-                        <TextBlock Grid.Column="2" Text="从站通过 UDP 广播探测主站，默认 5178。"
+                        <TextBlock Grid.Column="2" Text="主站开启发现后在该端口应答从站扫描，默认 5178。"
                                    Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0" />
+                    </Grid>
+
+                    <!-- 从站始终按该端口扫描；主站关闭发现时主站页隐藏此字段，但从站仍需配置。 -->
+                    <Grid Margin="0,0,0,10"
+                          Visibility="{Binding ShowSlaveSettings, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="260" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="发现端口 (UDP)" Foreground="#374151" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}"
+                                 Text="{Binding DiscoveryPortText, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Grid.Column="2" Text="从站按该端口广播/单播扫描主站；与主站启用发现时的端口保持一致，默认 5178。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"
+                                   TextWrapping="Wrap" />
                     </Grid>
 
                     <Grid Margin="0,0,0,10">
@@ -144,13 +186,13 @@
                             <ColumnDefinition Width="130" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="附加扫描地址" Foreground="#374151" VerticalAlignment="Top" Margin="0,6,0,0" />
+                        <TextBlock Text="手动主站地址" Foreground="#374151" VerticalAlignment="Top" Margin="0,6,0,0" />
                         <StackPanel Grid.Column="1">
                             <TextBox Style="{StaticResource InputBox}" Height="72" AcceptsReturn="True"
                                      TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto"
                                      VerticalContentAlignment="Top"
                                      Text="{Binding ExtraMasterEndpoints, UpdateSourceTrigger=PropertyChanged}" />
-                            <TextBlock Text="每行一个主站地址，格式为 IP 或 IP:连接端口（如 192.168.1.10:5177）。默认会在本机所有可用网卡的广播地址上扫描。"
+                            <TextBlock Text="每行一个手动主站地址，格式为 IPv4 或域名，可带连接端口（如 master.local:5177）。这些地址不参与 UDP 发现，自动连接时按填写端口直接 TCP 连接；局域网广播扫描仍正常进行。"
                                        Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
                         </StackPanel>
                     </Grid>

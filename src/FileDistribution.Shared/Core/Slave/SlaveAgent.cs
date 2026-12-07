@@ -2070,7 +2070,10 @@ public sealed class SlaveAgent : IAsyncDisposable
         }
     }
 
-    /// <summary>处理主站下发的接收目录：校验、创建、保存并回报结果。</summary>
+    /// <summary>
+    /// 处理主站下发的接收目录：主站目录优先；校验格式、创建并实际探测可写性，
+    /// 只有主站目录不可用时才回退到本程序目录下的临时目录。
+    /// </summary>
     private async Task HandleSetTargetAsync(Envelope message, CancellationToken cancellationToken)
     {
         var path = PathHelper.NormalizeDirectory(message.TargetPath);
@@ -2081,6 +2084,10 @@ public sealed class SlaveAgent : IAsyncDisposable
             try
             {
                 Directory.CreateDirectory(path);
+                if (!FileSystemHelper.CanWriteInto(path, out var writeError))
+                {
+                    error = writeError;
+                }
             }
             catch (Exception ex)
             {
@@ -2091,12 +2098,37 @@ public sealed class SlaveAgent : IAsyncDisposable
         if (error is not null)
         {
             _log.Warn($"主站下发的接收目录不可用：{error}");
+
+            var fallback = string.Empty;
+            try
+            {
+                fallback = TempPaths.Root;
+                if (FileSystemHelper.CanWriteInto(fallback, out var fallbackError))
+                {
+                    _log.Warn($"改用本机临时目录作为接收目录：{fallback}");
+                    TargetDirectory = fallback;
+                    TargetDirectoryChanged?.Invoke(fallback);
+                }
+                else
+                {
+                    _log.Warn($"本机临时目录也不可用：{fallbackError}，保持原接收目录。");
+                    fallback = string.Empty;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"无法使用本机临时目录作为接收目录：{ex.Message}");
+                fallback = string.Empty;
+            }
+
             await SendAsync(new Envelope
             {
                 Type = MessageTypes.TargetAck,
                 Success = false,
-                TargetPath = path,
-                Message = error
+                TargetPath = fallback.Length > 0 ? fallback : path,
+                Message = fallback.Length > 0
+                    ? $"{error}；已回退到本机临时目录：{fallback}"
+                    : error
             }).ConfigureAwait(false);
             await SendNoticeAsync(cancellationToken).ConfigureAwait(false);
             return;

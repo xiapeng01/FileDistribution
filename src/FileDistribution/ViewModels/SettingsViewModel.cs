@@ -59,6 +59,7 @@ public sealed class SettingsViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsSlaveRole));
                 OnPropertyChanged(nameof(ShowMasterSettings));
                 OnPropertyChanged(nameof(ShowSlaveSettings));
+                OnPropertyChanged(nameof(ShowMasterDiscoverySettings));
             }
         }
     }
@@ -75,14 +76,18 @@ public sealed class SettingsViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsMasterRole));
                 OnPropertyChanged(nameof(ShowMasterSettings));
                 OnPropertyChanged(nameof(ShowSlaveSettings));
+                OnPropertyChanged(nameof(ShowMasterDiscoverySettings));
             }
         }
     }
 
-    /// <summary>主站关心的参数：TCP 端口、源目录、默认从站目录。</summary>
+    /// <summary>主站关心的参数：TCP 端口、发现开关、对外域名、源目录、默认从站目录。</summary>
     public bool ShowMasterSettings => _draft.Role == RunRole.Master;
 
-    /// <summary>从站关心的参数：扫描间隔、目标目录、附加扫描地址。</summary>
+    /// <summary>主站启用发现时才显示的相关参数。</summary>
+    public bool ShowMasterDiscoverySettings => ShowMasterSettings && _draft.EnableDiscovery;
+
+    /// <summary>从站关心的参数：扫描间隔、目标目录、手动主站地址。</summary>
     public bool ShowSlaveSettings => _draft.Role == RunRole.Slave;
 
     public string ClientName
@@ -109,6 +114,35 @@ public sealed class SettingsViewModel : ObservableObject
             }
 
             OnPropertyChanged();
+        }
+    }
+
+    /// <summary>主站在发现应答中对外公布的域名或主机名，留空则只公布本机 IPv4。</summary>
+    public string AdvertisedHost
+    {
+        get => _draft.AdvertisedHost;
+        set
+        {
+            if (_draft.AdvertisedHost != value)
+            {
+                _draft.AdvertisedHost = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>主站是否响应从站的 UDP 发现扫描。</summary>
+    public bool EnableDiscovery
+    {
+        get => _draft.EnableDiscovery;
+        set
+        {
+            if (_draft.EnableDiscovery != value)
+            {
+                _draft.EnableDiscovery = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(ShowMasterDiscoverySettings));
+            }
         }
     }
 
@@ -366,9 +400,14 @@ public sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(IsMasterRole));
         OnPropertyChanged(nameof(IsSlaveRole));
         OnPropertyChanged(nameof(ShowMasterSettings));
+        OnPropertyChanged(nameof(ShowMasterDiscoverySettings));
         OnPropertyChanged(nameof(ShowSlaveSettings));
         OnPropertyChanged(nameof(ClientName));
         OnPropertyChanged(nameof(TcpPortText));
+        OnPropertyChanged(nameof(AdvertisedHost));
+        OnPropertyChanged(nameof(EnableDiscovery));
+        OnPropertyChanged(nameof(AccessKeyText));
+        OnPropertyChanged(nameof(RemoteDesktopPortText));
         OnPropertyChanged(nameof(DiscoveryPortText));
         OnPropertyChanged(nameof(ScanIntervalText));
         OnPropertyChanged(nameof(SourceDirectory));
@@ -428,10 +467,18 @@ public sealed class SettingsViewModel : ObservableObject
             return false;
         }
 
-        if (!int.TryParse(DiscoveryPortText, out var discoveryPort) || discoveryPort is < 1024 or > 65535)
+        // 发现端口是从站扫描与主站应答共用的参数。主站关闭发现时该字段对主站隐藏，
+        // 此时不校验、保留原值，避免隐藏字段阻止保存；从站始终需要这个端口。
+        int? discoveryPort = null;
+        if (_draft.Role == RunRole.Slave || _draft.EnableDiscovery)
         {
-            _dialogs.ShowError("设置无效", "发现端口必须是 1024 - 65535 之间的整数。");
-            return false;
+            if (!int.TryParse(DiscoveryPortText, out var parsedPort) || parsedPort is < 1024 or > 65535)
+            {
+                _dialogs.ShowError("设置无效", "发现端口必须是 1024 - 65535 之间的整数。");
+                return false;
+            }
+
+            discoveryPort = parsedPort;
         }
 
         if (_draft.Role == RunRole.Master)
@@ -441,12 +488,15 @@ public sealed class SettingsViewModel : ObservableObject
                 return false;
             }
         }
-        else if (!ValidateSlave(discoveryPort))
+        else if (!ValidateSlave(discoveryPort ?? _draft.DiscoveryPort))
         {
             return false;
         }
 
-        _draft.DiscoveryPort = discoveryPort;
+        if (discoveryPort.HasValue)
+        {
+            _draft.DiscoveryPort = discoveryPort.Value;
+        }
         _settings.CopyFrom(_draft);
 
         if (!_settingsService.Save(_settings))
@@ -508,8 +558,8 @@ public sealed class SettingsViewModel : ObservableObject
         return true;
     }
 
-    /// <summary>主站只校验自己关心的参数：TCP 端口、源目录存在性、默认从站目录格式。</summary>
-    private bool ValidateMaster(int discoveryPort)
+    /// <summary>主站只校验自己关心的参数：TCP 端口、启用发现时的发现端口、源目录存在性、默认从站目录格式。</summary>
+    private bool ValidateMaster(int? discoveryPort)
     {
         if (!int.TryParse(TcpPortText, out var tcpPort) || tcpPort is < 1024 or > 65535)
         {
@@ -517,9 +567,17 @@ public sealed class SettingsViewModel : ObservableObject
             return false;
         }
 
-        if (discoveryPort == tcpPort)
+        if (discoveryPort.HasValue && discoveryPort.Value == tcpPort)
         {
             _dialogs.ShowError("设置无效", "TCP 监听端口与发现端口不能相同。");
+            return false;
+        }
+
+        var advertised = AdvertisedHost.Trim();
+        if (advertised.Length > 0 &&
+            Uri.CheckHostName(advertised) is not (UriHostNameType.Dns or UriHostNameType.IPv4))
+        {
+            _dialogs.ShowError("设置无效", "对外域名/主机名格式不正确，请填写域名或主机名，例如 master.local。");
             return false;
         }
 
@@ -550,6 +608,7 @@ public sealed class SettingsViewModel : ObservableObject
         }
 
         _draft.TcpPort = tcpPort;
+        _draft.AdvertisedHost = advertised;
         return true;
     }
 
@@ -574,16 +633,16 @@ public sealed class SettingsViewModel : ObservableObject
             }
         }
 
-        var endpoints = NetworkHelper.ParseEndpoints(ExtraMasterEndpoints, _draft.TcpPort, out var invalidCount);
+        var addresses = NetworkHelper.ParseMasterAddresses(ExtraMasterEndpoints, _draft.TcpPort, out var invalidCount);
         if (invalidCount > 0)
         {
             _dialogs.ShowError("设置无效",
-                $"有 {invalidCount} 个附加扫描地址格式不正确，请使用“IP”或“IP:端口”，例如 192.168.1.10:{_draft.TcpPort}。");
+                $"有 {invalidCount} 个附加扫描地址格式不正确，请使用“IPv4 或域名[:端口]”，例如 master.local:{_draft.TcpPort}。");
             return false;
         }
 
         _draft.ExtraMasterEndpoints = string.Join(Environment.NewLine,
-            endpoints.Select(e => $"{e.Address}:{e.Port}"));
+            addresses.Select(e => e.Text));
         OnPropertyChanged(nameof(ExtraMasterEndpoints));
         _draft.ScanIntervalSeconds = interval;
         return true;

@@ -9,10 +9,12 @@ public sealed class ManualMasterItem : ObservableObject
 
     public ManualMasterItem(string address) => Address = address;
 
-    /// <summary>形如 192.168.1.10:5177（连接端口）。</summary>
+    /// <summary>形如 192.168.1.10:5177 或 master.local:5177（连接端口）。</summary>
     public string Address { get; }
 
     public string Host => Address[..Address.LastIndexOf(':')];
+
+    public int Port => int.TryParse(Address[(Address.LastIndexOf(':') + 1)..], out var port) ? port : 0;
 
     public bool IsOnline
     {

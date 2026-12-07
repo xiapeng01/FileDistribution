@@ -437,20 +437,47 @@
                                    Style="{StaticResource Caption}" TextWrapping="Wrap" />
                     </Border>
 
-                    <ItemsControl ItemsSource="{Binding Slaves}" Margin="0,12,0,0">
-                        <ItemsControl.ItemTemplate>
+                    <ListBox ItemsSource="{Binding Slaves}" Margin="0,12,0,0"
+                             Background="Transparent" BorderThickness="0" Padding="0"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="Padding" Value="0" />
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="Background" Value="{StaticResource SoftBackground}" />
+                                <Setter Property="BorderBrush" Value="{StaticResource BorderLight}" />
+                                <Setter Property="BorderThickness" Value="1" />
+                                <Style.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter Property="Background" Value="#F3F5FF" />
+                                    </Trigger>
+                                    <Trigger Property="IsSelected" Value="True">
+                                        <Setter Property="Background" Value="#E8ECFF" />
+                                        <Setter Property="BorderBrush" Value="#6366F1" />
+                                        <Setter Property="BorderThickness" Value="2" />
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <Border Background="{StaticResource SoftBackground}" BorderBrush="{StaticResource BorderLight}"
-                                        BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,8">
+                                <Border Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"
+                                        BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"
+                                        BorderThickness="{Binding BorderThickness, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"
+                                        CornerRadius="8" Padding="14" Margin="0,0,0,8"
+                                        ContextMenuOpening="OnSlaveContextMenuOpening">
                                     <Border.ContextMenu>
                                         <!-- 次要操作收进右键菜单，右侧只留常用按钮。
                                              命令与命令参数由 MasterView.OnSlaveContextMenuOpening
-                                             统一下发（弹出层里拿不到页面的 DataContext）。 -->
-                                        <ContextMenu ContextMenuOpening="OnSlaveContextMenuOpening">
-                                            <MenuItem Header="设置目录" Tag="setTarget" />
-                                            <MenuItem Header="改名" Tag="rename" />
+                                             统一下发（弹出层里拿不到页面的 DataContext）。
+                                             注意：ContextMenuOpening 必须由拥有菜单的 Border 引发，
+                                             挂在 ContextMenu 自身上不会被触发。 -->
+                                        <ContextMenu>
+                                            <MenuItem Header="设置目录" Tag="setTarget" Click="OnSlaveMenuItemClick" />
+                                            <MenuItem Header="改名" Tag="rename" Click="OnSlaveMenuItemClick" />
                                             <Separator />
-                                            <MenuItem Header="剔除" Tag="kick" />
+                                            <MenuItem Header="剔除" Tag="kick" Click="OnSlaveMenuItemClick" />
                                         </ContextMenu>
                                     </Border.ContextMenu>
                                     <StackPanel>
@@ -467,20 +494,28 @@
                                                      Fill="{Binding Stage, Converter={StaticResource StageToBrush}}" />
 
                                             <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
-                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Grid VerticalAlignment="Center">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
                                                     <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
                                                                VerticalAlignment="Center"
                                                                TextTrimming="CharacterEllipsis"
                                                                ToolTip="{Binding DisplayName}" />
-                                                    <TextBlock Text="{Binding MachineName}" Style="{StaticResource Caption}"
-                                                               Margin="6,0,0,0" VerticalAlignment="Center"
+                                                    <TextBlock Grid.Column="1" Text="{Binding MachineName}"
+                                                               Style="{StaticResource Caption}" Margin="6,0,0,0"
+                                                               VerticalAlignment="Center" MaxWidth="120"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip="{Binding MachineName}"
                                                                Visibility="{Binding HasSlaveName, Converter={StaticResource BoolToVisibility}}" />
-                                                    <Border Background="#7C3AED" CornerRadius="4"
+                                                    <Border Grid.Column="2" Background="#7C3AED" CornerRadius="4"
                                                             Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center"
                                                             Visibility="{Binding IsConsoleClient, Converter={StaticResource BoolToVisibility}}">
                                                         <TextBlock Text="控制台" FontSize="10" Foreground="White" />
                                                     </Border>
-                                                </StackPanel>
+                                                </Grid>
                                                 <TextBlock Style="{StaticResource Caption}"
                                                            TextTrimming="CharacterEllipsis">
                                                     <Run Text="{Binding RemoteAddress, Mode=OneWay}" /><Run Text="  ·  v" /><Run Text="{Binding AppVersion, Mode=OneWay}" />
@@ -543,8 +578,8 @@
                                     </StackPanel>
                                 </Border>
                             </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
                 </StackPanel>
             </Border>
         </StackPanel>

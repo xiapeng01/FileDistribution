@@ -237,7 +237,7 @@ public sealed class SlaveConnection : ObservableObject, IAsyncDisposable
         ? "接收目录未设置"
         : RemoteTargetDirectory;
 
-    /// <summary>从站报告接收目录不可用，需要主站设置。</summary>
+    /// <summary>从站上报的目录状态（仅供参考；主站默认目录每次连接都会下发，不再依赖此标志）。</summary>
     public bool NeedsTarget
     {
         get => _needsTarget;
