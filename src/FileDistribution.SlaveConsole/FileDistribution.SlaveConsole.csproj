@@ -14,9 +14,11 @@
          天数：距 2000-01-01 的天数；秒数：当天已过秒数 ÷ 2（版本号单字段上限 65535） -->
     <MajorVersion>1</MajorVersion>
     <MinorVersion>0</MinorVersion>
-    <BuildDay>$([System.DateTime]::Now.Subtract($([System.DateTime]::Parse("2000-01-01"))).TotalDays.ToString("0"))</BuildDay>
-    <BuildSecond>$([System.Math]::Floor($([MSBuild]::Divide($([System.DateTime]::Now.TimeOfDay.TotalSeconds.ToString("0")), 2))))</BuildSecond>
+    <!-- 统一用 UTC：与 WPF 主程序、CI 规则保持一致 -->
+    <BuildDay>$([System.DateTime]::UtcNow.Subtract($([System.DateTime]::Parse("2000-01-01"))).Days)</BuildDay>
+    <BuildSecond>$([System.Math]::Floor($([MSBuild]::Divide($([System.DateTime]::UtcNow.TimeOfDay.TotalSeconds), 2))))</BuildSecond>
     <Version>$(MajorVersion).$(MinorVersion).$(BuildDay).$(BuildSecond)</Version>
+    <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <InformationalVersion>$(Version)</InformationalVersion>
   </PropertyGroup>

@@ -70,6 +70,20 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 
 > 同一台机器上联调时，先启动主站，再修改配置文件切换为从站后启动第二个实例即可（配置见下文）。
 
+## 主站自动升级（仅主站模式）
+
+主站程序支持从 GitHub Releases 自动检查并升级自身；**从站不使用该功能**，从站只接受主站下发的升级包（`deployBegin{Upgrade=true}` → 从站 `RunUpgradeAsync` 自替换重启 → `--resume-upgrade` 重连），两种升级链路完全隔离。
+
+- **开关**：主站「设置 → 自动升级（仅主站）」中勾选「启动时自动检查新版本」。该分区在从站角色下隐藏；即使配置里残留 `AutoUpdateEnabled=true`，从站模式的所有入口都有角色守卫，不会触发任何检查。设置页另有「立即检查更新」按钮可手动触发（手动检查不受 24 小时间隔限制）。
+- **版本规则**：`主.次.UTC 基准日天数.当日 UTC 秒数/2`（如 `1.0.9499.43200`），由两个 exe 的 `.csproj` 在每次构建时生成，本地与 CI 规则一致。发布标签固定带 `v` 前缀。
+- **升级链路**：`releases/latest`（读 302 标签，不走限流的 API）→ `SHA256SUMS.txt` 定位便携包并取校验和 → 升级对话框人工确认 → 下载 `Portable-FD.zip` / `Portable-SC.zip` → SHA-256 校验 + 去 Zone.Identifier → 解压到暂存目录 → 以暂存目录里的新版 exe 启动助手（`--apply-update`）→ 助手按 PID 等主进程退出后覆盖程序目录 → 拉起新版本。安装态（注册表记录的安装目录）会弹一次 UAC，并经 `explorer.exe` 降权启动新版本；便携态全程免 UAC。
+- **配置保护**：升级覆盖时刻意跳过 `settings.json` 与 `tmp` 目录。本项目的 `settings.json` 放在程序目录且决定主站/从站角色，若被发布包里的默认配置覆盖，主站重启后会变成从站——回归测试 `update_config_not_overwritten` 专门守住这条边界。
+- **日志**：升级专用日志写在 `%LOCALAPPDATA%\FileDistribution\Logs\update-log-yyyyMMdd.txt`（助手进程无窗口、无 DI，故用独立静态日志器）；检查/发现新版本的结果同时写入主程序日志面板。
+
+发布流水线在 `.github/workflows/release.yml`：push 到 `main`/`master`（或手动触发）即 `dotnet publish` 两次（FD / SC），用 NSIS 生成 `Setup-FD.exe`/`Setup-SC.exe`，用 `ZipFile` 生成 `Portable-FD.zip`/`Portable-SC.zip`，产出 `SHA256SUMS.txt`，创建 Release 并跑回归测试。NSIS 脚本在 `installer/setup.nsi`，必须以 **UTF-8 BOM** 保存。资产名是客户端与 CI 的固定约定，改名需同时改 `release.yml` 与 `UpdateService.cs`。
+
+回归测试：`dotnet run --project tests/UpdateTests -c Release`。覆盖标签归一化、版本比较、仅 ZIP 资产选择、提权参数、ZIP 解压/覆盖/Zip Slip、助手端到端等待与重试、配置保护、设置持久化；在线检测/下载校验在无网络或未发布时自动跳过，不误报失败。
+
 ## 网络与防火墙
 
 | 用途 | 协议 | 默认端口 |

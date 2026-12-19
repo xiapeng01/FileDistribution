@@ -1,0 +1,223 @@
+name: 自动构建并发布 Release
+
+# 每次推送到 main / master 自动构建，并用程序集版本号打标签创建 GitHub Release。
+# 产物资产名固定为 ASCII，客户端（仅主站模式的自动升级）据此直接拼下载地址，无需调用 GitHub API：
+#   - Setup-FD.exe       不含运行时，需本机安装 .NET 10 桌面运行时
+#   - Setup-SC.exe       自带运行时（win-x64），无需安装 .NET
+#   - Portable-FD.zip    不含运行时的便携包（自动升级实际下载这个）
+#   - Portable-SC.zip    自带运行时的便携包
+#   - SHA256SUMS.txt     上述四个资产的 SHA-256，供客户端下载后校验
+#
+# 注意：从站不参与本流程。从站程序（FileDistribution.SlaveConsole）由主站通过
+# deployBegin{Upgrade=true} 被动推送升级，不走 GitHub Releases。
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 同一分支的多次推送串行执行，避免并发抢同一个版本标签导致 Release 创建失败。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  # 禁用 MSBuild 节点复用：常驻节点会在步骤结束后仍持有输出句柄，导致 Job 无法结束。
+  MSBUILDDISABLENODEREUSE: 1
+  PROJECT_PATH: src/FileDistribution/FileDistribution.csproj
+  TEST_PROJECT: tests/UpdateTests/UpdateTests.csproj
+  PUBLISH_DIR_FD: publish-framework-dependent
+  PUBLISH_DIR_SC: publish-self-contained
+  NSI_PATH: installer/setup.nsi
+  APP_NAME: FileDistribution
+
+jobs:
+  release:
+    name: 构建并发布
+    runs-on: windows-latest   # WPF（net10.0-windows）只能在 Windows 上编译；镜像自带 NSIS
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: 缓存 NuGet 包
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: ${{ runner.os }}-nuget-
+
+      - name: 还原依赖
+        shell: pwsh
+        run: |
+          dotnet restore "$env:PROJECT_PATH"
+          dotnet restore "$env:PROJECT_PATH" -r win-x64
+          dotnet restore "$env:TEST_PROJECT"
+
+      - name: 发布（不含运行时）
+        shell: pwsh
+        run: dotnet publish "$env:PROJECT_PATH" -c Release --no-restore -o "$env:PUBLISH_DIR_FD" /p:DebugType=none
+
+      - name: 发布（自带运行时 win-x64）
+        shell: pwsh
+        run: dotnet publish "$env:PROJECT_PATH" -c Release -r win-x64 --self-contained true --no-restore -o "$env:PUBLISH_DIR_SC" /p:DebugType=none
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $version = (Get-Item "$env:PUBLISH_DIR_FD/FileDistribution.dll").VersionInfo.FileVersion
+          if ([string]::IsNullOrWhiteSpace($version)) { throw "无法从产物中读取版本号" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "版本号：$version"
+
+      - name: 生成 NSIS 安装包（两个版本）
+        id: setup
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          # 控制台统一用 UTF-8：否则中文经 pwsh → 原生命令传参时会被按系统代码页截断。
+          $OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+          $root = (Get-Location).Path
+
+          $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source }
+          if (-not $makensis) {
+            Write-Host "未发现 NSIS，尝试通过 Chocolatey 安装..."
+            choco install nsis -y --no-progress
+            $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) { throw "未找到 makensis（NSIS）" }
+          Write-Host "makensis：$makensis"
+
+          $license = ""
+          $srcLicense = Join-Path $root "LICENSE"
+          if (Test-Path $srcLicense) {
+            $license = Join-Path $root "installer\LICENSE.txt"
+            Copy-Item $srcLicense $license -Force
+          } else {
+            Write-Host "::warning::未找到 LICENSE，安装向导将跳过许可页面"
+          }
+
+          $icon = Join-Path $root 'src\FileDistribution\Assets\app.ico'
+          if (-not (Test-Path $icon)) {
+            Write-Host "::warning::未找到图标 $icon，使用 NSIS 默认图标"
+            $icon = ""
+          }
+
+          function Nsis-Path([string]$p) { if ($p -match ' ') { return "`"$p`"" } return $p }
+
+          function New-Installer([string]$publishDir, [string]$outFile, [string]$installKind) {
+            $nsisArgs = @(
+              "/DAPP_VERSION=$env:VERSION"
+              "/DPUBLISH_DIR=$(Nsis-Path (Join-Path $root $publishDir))"
+              "/DOUTFILE=$(Nsis-Path $outFile)"
+              "/DINSTALL_KIND=$installKind"
+            )
+            if ($license) { $nsisArgs += "/DLICENSE_FILE=$(Nsis-Path $license)" }
+            if ($icon)    { $nsisArgs += "/DICON_FILE=$(Nsis-Path $icon)" }
+            $nsisArgs += "$env:NSI_PATH"
+
+            & $makensis $nsisArgs
+            if ($LASTEXITCODE -ne 0) { Write-Host "::warning::makensis 退出码 $LASTEXITCODE（可能是警告）" }
+            if (-not (Test-Path $outFile)) { throw "安装包生成失败，未找到产物：$outFile" }
+            Write-Host "安装包 $(Split-Path $outFile -Leaf)：$((Get-Item $outFile).Length / 1MB) MB"
+          }
+
+          $setupFd = Join-Path $root "Setup-FD.exe"
+          $setupSc = Join-Path $root "Setup-SC.exe"
+          New-Installer $env:PUBLISH_DIR_FD $setupFd "FD"
+          New-Installer $env:PUBLISH_DIR_SC $setupSc "SC"
+
+          # 便携 ZIP：解压即用，不写注册表。自动升级统一使用便携包，
+          # 部署方式只决定覆盖程序目录时要不要提权。
+          function New-PortableZip([string]$publishDir, [string]$outFile) {
+            if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+            }
+            if (Test-Path $outFile) { Remove-Item $outFile -Force }
+            [IO.Compression.ZipFile]::CreateFromDirectory(
+              (Resolve-Path $publishDir).Path,
+              $outFile,
+              [IO.Compression.CompressionLevel]::Optimal,
+              $false)   # 不包含顶层目录，解压后直接就是程序文件
+            Write-Host "便携包 $(Split-Path $outFile -Leaf)：$((Get-Item $outFile).Length / 1MB) MB"
+          }
+          $zipFd = Join-Path $root "Portable-FD.zip"
+          $zipSc = Join-Path $root "Portable-SC.zip"
+          New-PortableZip $env:PUBLISH_DIR_FD $zipFd
+          New-PortableZip $env:PUBLISH_DIR_SC $zipSc
+
+          $sums = Join-Path $root "SHA256SUMS.txt"
+          $lines = @()
+          foreach ($f in @($setupFd, $setupSc, $zipFd, $zipSc)) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLower()
+            $lines += "$hash  $(Split-Path $f -Leaf)"
+          }
+          [IO.File]::WriteAllLines($sums, $lines, [Text.UTF8Encoding]::new($false))
+
+          "setup_fd=$setupFd" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_sc=$setupSc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_fd=$zipFd" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sc=$zipSc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sums=$sums" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 上传安装包构件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-v${{ steps.ver.outputs.version }}
+          path: |
+            ${{ steps.setup.outputs.setup_fd }}
+            ${{ steps.setup.outputs.setup_sc }}
+            ${{ steps.setup.outputs.zip_fd }}
+            ${{ steps.setup.outputs.zip_sc }}
+            ${{ steps.setup.outputs.sums }}
+
+      - name: 创建 GitHub Release 并上传资产
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_PAGER: cat
+          VERSION: ${{ steps.ver.outputs.version }}
+          SETUP_FD: ${{ steps.setup.outputs.setup_fd }}
+          SETUP_SC: ${{ steps.setup.outputs.setup_sc }}
+          ZIP_FD: ${{ steps.setup.outputs.zip_fd }}
+          ZIP_SC: ${{ steps.setup.outputs.zip_sc }}
+          SUMS: ${{ steps.setup.outputs.sums }}
+        run: |
+          $OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $tag = "v$env:VERSION"
+          # 同一秒内的再次推送会导致标签冲突，此时追加运行号保证唯一。
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $tag = "$tag.$env:GITHUB_RUN_NUMBER" }
+          gh release create $tag $env:SETUP_FD $env:SETUP_SC $env:ZIP_FD $env:ZIP_SC $env:SUMS `
+            --title "目录分发工具 v$env:VERSION" `
+            --generate-notes `
+            --target $env:GITHUB_SHA
+
+      - name: 自动更新回归测试
+        shell: pwsh
+        run: |
+          # 放在发布之后：此时线上已有新 Release，在线链路也能真正验证。
+          dotnet run --project "$env:TEST_PROJECT" -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { throw "自动更新回归测试未通过（退出码 $LASTEXITCODE）" }
+
+      - name: 关闭编译常驻进程
+        if: always()
+        shell: pwsh
+        run: |
+          dotnet build-server shutdown
+          Get-Process -Name MSBuild,VBCSCompiler -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

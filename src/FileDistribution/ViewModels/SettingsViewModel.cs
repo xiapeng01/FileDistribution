@@ -31,11 +31,15 @@ public sealed class SettingsViewModel : ObservableObject
         BrowseSourceCommand = new RelayCommand(BrowseSource);
         BrowseTargetCommand = new RelayCommand(BrowseTarget);
         BrowseSingleFileTargetCommand = new RelayCommand(BrowseSingleFileTarget);
+        CheckForUpdateCommand = new RelayCommand(() => CheckForUpdateRequested?.Invoke());
     }
 
     public event Action? Applied;
 
     public event Action? CloseRequested;
+
+    /// <summary>主站「立即检查更新」按钮：由 MainViewModel 订阅并执行真正的检测。</summary>
+    public event Action? CheckForUpdateRequested;
 
     public RelayCommand SaveCommand { get; }
 
@@ -46,6 +50,9 @@ public sealed class SettingsViewModel : ObservableObject
     public RelayCommand BrowseTargetCommand { get; }
 
     public RelayCommand BrowseSingleFileTargetCommand { get; }
+
+    /// <summary>主站：立即检查更新（仅主站角色可见/可用）。</summary>
+    public RelayCommand CheckForUpdateCommand { get; }
 
     public bool IsMasterRole
     {
@@ -364,6 +371,20 @@ public sealed class SettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>主站：启动后自动检查新版本。仅主站角色可见；从站不使用自动升级。</summary>
+    public bool AutoUpdateEnabled
+    {
+        get => _draft.AutoUpdateEnabled;
+        set
+        {
+            if (_draft.AutoUpdateEnabled != value)
+            {
+                _draft.AutoUpdateEnabled = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
     /// <summary>开启“以管理员权限启动”时询问是否立即提权重启。</summary>
     private void AskRestartAsAdmin()
     {
@@ -421,6 +442,7 @@ public sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(KillProcessPattern));
         OnPropertyChanged(nameof(RunAsAdmin));
         OnPropertyChanged(nameof(AutoStartOnBoot));
+        OnPropertyChanged(nameof(AutoUpdateEnabled));
     }
 
     private void BrowseSource()

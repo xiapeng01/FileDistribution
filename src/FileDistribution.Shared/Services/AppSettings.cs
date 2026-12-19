@@ -48,6 +48,7 @@ public sealed class AppSettings : ObservableObject
     private bool _runAsAdmin;
     private bool _clearTargetBeforeDeploy;
     private bool _autoStartOnBoot;
+    private bool _autoUpdateEnabled;
     private List<CommandScriptSetting> _commandScripts = new();
 
     public RunRole Role
@@ -236,6 +237,16 @@ public sealed class AppSettings : ObservableObject
         set => SetProperty(ref _autoStartOnBoot, value);
     }
 
+    /// <summary>
+    /// 主站：启动后自动检查 GitHub Releases 上的新版本并提示升级。
+    /// 仅在 Role == Master 时生效；从站由主站被动升级，从不读取本开关。
+    /// </summary>
+    public bool AutoUpdateEnabled
+    {
+        get => _autoUpdateEnabled;
+        set => SetProperty(ref _autoUpdateEnabled, value);
+    }
+
     [JsonIgnore]
     public string RoleText => Role == RunRole.Master ? "主站" : "从站";
 
@@ -266,6 +277,7 @@ public sealed class AppSettings : ObservableObject
         RunAsAdmin = RunAsAdmin,
         ClearTargetBeforeDeploy = ClearTargetBeforeDeploy,
         AutoStartOnBoot = AutoStartOnBoot,
+        AutoUpdateEnabled = AutoUpdateEnabled,
         CommandScripts = CommandScripts.Select(s => s.Clone()).ToList()
     };
 
@@ -296,6 +308,7 @@ public sealed class AppSettings : ObservableObject
         RunAsAdmin = other.RunAsAdmin;
         ClearTargetBeforeDeploy = other.ClearTargetBeforeDeploy;
         AutoStartOnBoot = other.AutoStartOnBoot;
+        AutoUpdateEnabled = other.AutoUpdateEnabled;
         CommandScripts = other.CommandScripts.Select(s => s.Clone()).ToList();
         OnPropertyChanged(nameof(RoleText));
     }

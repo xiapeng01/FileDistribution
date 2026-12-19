@@ -199,6 +199,28 @@
                 </StackPanel>
             </Border>
 
+            <!-- 自动升级（仅主站；从站由主站被动升级，不显示本节） -->
+            <Border Style="{StaticResource Card}" Margin="0,0,0,14"
+                    Visibility="{Binding ShowMasterSettings, Converter={StaticResource BoolToVisibility}}">
+                <StackPanel>
+                    <TextBlock Text="自动升级（仅主站）" Style="{StaticResource SectionTitle}" Margin="0,0,0,4" />
+                    <TextBlock Text="开启后主站启动时会检查 GitHub 上的新版本并提示升级；升级会下载便携包、校验 SHA-256 后覆盖主站程序目录并重启。从站不使用此功能，只接受主站下发的升级包。"
+                               Style="{StaticResource Caption}" Margin="0,0,0,12" TextWrapping="Wrap" />
+
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                        <CheckBox Content="启动时自动检查新版本" Style="{StaticResource ThemeCheckBox}"
+                                  IsChecked="{Binding AutoUpdateEnabled}" VerticalAlignment="Center" FontSize="13" />
+                        <TextBlock Text="每 24 小时最多检查一次，避免频繁访问外网。"
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <Button Content="立即检查更新" Style="{StaticResource SecondaryButton}"
+                            HorizontalAlignment="Left" Padding="14,6" FontSize="12"
+                            Command="{Binding CheckForUpdateCommand}" />
+                </StackPanel>
+            </Border>
+
             <!-- 目录 -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,14">
                 <StackPanel>

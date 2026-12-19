@@ -4,6 +4,7 @@ using FileDistribution.Common;
 using FileDistribution.Core.Deployment;
 using FileDistribution.Core.Remote;
 using FileDistribution.Services;
+using FileDistribution.Update;
 using FileDistribution.ViewModels;
 using FileDistribution.Views;
 
@@ -14,10 +15,31 @@ public partial class App : Application
     private MainViewModel? _main;
     private SettingsService? _settingsService;
     private AppSettings? _settings;
+    /// <summary>是否以升级助手模式启动（该模式不创建主窗口、不初始化网络）。</summary>
+    private bool _helperMode;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // 升级助手模式分流：必须放在任何窗口创建、网络监听、开机自启动登记之前。
+        // 助手由主站自动升级流程从「暂存目录里的新版 exe」拉起，只做覆盖与重启。
+        // 该模式与主站/从站角色无关，但只有主站自动升级代码会启动它；
+        // 从站由主站被动升级，其升级链路（SlaveAgent.RunUpgradeAsync）不依赖本分支。
+        if (UpdateHelper.IsHelperMode(e.Args))
+        {
+            _helperMode = true;
+            if (!UpdateHelper.TryGetArgs(e.Args, out var staging, out var target,
+                    out var mainPid, out var noLaunch, out var elevated))
+            {
+                AppLogger.Error("升级助手：参数无效", nameof(OnStartup));
+                Shutdown(2);
+                return;
+            }
+
+            Shutdown(UpdateHelper.Run(staging, target, mainPid, noLaunch, elevated));
+            return;
+        }
 
         // 远程桌面：尽早启用 Per-Monitor DPI 感知，否则采集到的画面会被降采样。
         RdScreenCapture.EnsureDpiAwareness();
@@ -97,6 +119,14 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // 助手进程不写常规退出日志，也不碰业务配置；只刷盘升级日志后退出。
+        if (_helperMode)
+        {
+            AppLogger.Shutdown();
+            base.OnExit(e);
+            return;
+        }
+
         // 退出时把当前全部参数写回应用目录，下次启动直接载入。
         try
         {
@@ -119,6 +149,7 @@ public partial class App : Application
             // 退出阶段忽略异常。
         }
 
+        AppLogger.Shutdown();
         base.OnExit(e);
     }
 
