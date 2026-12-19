@@ -34,6 +34,7 @@ public sealed class MainViewModel : ObservableObject, IUpdateHost
 
         OpenSettingsCommand = new RelayCommand(OpenSettings);
         CloseSettingsCommand = new RelayCommand(CloseSettings);
+        CheckForUpdateCommand = new RelayCommand(() => _ = CheckForUpdateAsync(manual: true));
     }
 
     public MasterViewModel Master { get; }
@@ -47,6 +48,12 @@ public sealed class MainViewModel : ObservableObject, IUpdateHost
     public RelayCommand OpenSettingsCommand { get; }
 
     public RelayCommand CloseSettingsCommand { get; }
+
+    /// <summary>主站头部「检查更新」按钮（从站模式隐藏且不触发）。</summary>
+    public RelayCommand CheckForUpdateCommand { get; }
+
+    /// <summary>当前是否主站模式（控制「检查更新」按钮显隐）。</summary>
+    public bool IsMaster => _settings.Role == RunRole.Master;
 
     public bool IsSettingsVisible
     {
@@ -150,6 +157,7 @@ public sealed class MainViewModel : ObservableObject, IUpdateHost
         IsSettingsVisible = false;
         OnPropertyChanged(nameof(RoleText));
         OnPropertyChanged(nameof(RoleBadgeBrush));
+        OnPropertyChanged(nameof(IsMaster));
         OnPropertyChanged(nameof(ClientName));
         OnPropertyChanged(nameof(LocalIpText));
         Master.NotifySettingsChanged();

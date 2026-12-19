@@ -61,6 +61,11 @@
                             VerticalAlignment="Center">
                     <TextBlock Text="{Binding LocalIpText, StringFormat=本机 IP  {0}}" Foreground="#94A3B8"
                                FontSize="12" VerticalAlignment="Center" Margin="0,0,14,0" />
+                    <!-- 自动升级只在主站模式可用；从站由主站被动升级，不显示此按钮 -->
+                    <Button Content="检查更新" Style="{StaticResource HeaderButton}" Margin="0,0,10,0"
+                            ToolTip="检查主站程序的新版本（仅主站模式）"
+                            Command="{Binding CheckForUpdateCommand}"
+                            Visibility="{Binding IsMaster, Converter={StaticResource BoolToVisibility}}" />
                     <Button Content="{Binding SettingsButtonText}" Style="{StaticResource HeaderButton}"
                             Command="{Binding OpenSettingsCommand}" />
                 </StackPanel>
