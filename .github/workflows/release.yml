@@ -61,9 +61,12 @@ jobs:
       - name: 还原依赖
         shell: pwsh
         run: |
+          # 顺序很关键：测试项目引用了主项目，restore 测试项目会顺带把主项目
+          # 按「无 RID」重新还原一次，覆盖掉 win-x64 的 assets。
+          # 因此必须把它放在最前面，最后再对主项目做带 -r win-x64 的还原。
+          dotnet restore "$env:TEST_PROJECT"
           dotnet restore "$env:PROJECT_PATH"
           dotnet restore "$env:PROJECT_PATH" -r win-x64
-          dotnet restore "$env:TEST_PROJECT"
 
       - name: 发布（不含运行时）
         shell: pwsh
