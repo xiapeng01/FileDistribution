@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using FileDistribution.Services;
 using FileDistribution.Update;
 
 namespace UpdateTests;
@@ -49,6 +50,7 @@ static class Program
             await Run("update_helper_elevation_arg", UpdateHelperElevationArg);
             await Run("update_helper_elevation_startinfo", UpdateHelperElevationStartInfo);
             await Run("update_settings_roundtrip", UpdateSettingsRoundTrip);
+            await Run("update_settings_read_write_same_path", UpdateSettingsReadWriteSamePath);
             await Run("update_config_not_overwritten", UpdateConfigNotOverwritten);
             await Run("update_zip_upgrade_chain", UpdateZipUpgradeChain);
             await Run("update_helper_upgrade_chain", UpdateHelperUpgradeChain);
@@ -280,6 +282,43 @@ static class Program
         loaded.AutoCheck = true;
         loaded.SkippedVersion = null;
         loaded.Save();
+        await Task.CompletedTask;
+    }
+
+    // ---------- 配置读写必须走同一路径（修复“勾选不能保存”） ----------
+
+    static async Task UpdateSettingsReadWriteSamePath()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "setpath-" + Guid.NewGuid().ToString("N")[..8]);
+        // 模拟安装版：应用目录不可写（指向一个已存在的“文件”，令目录创建失败），
+        // 配置只能落到 fallback。
+        var unwritableDir = Path.Combine(root, "blocked-app-dir");
+        var fallback = Path.Combine(root, "fallback", "settings.json");
+        try
+        {
+            Directory.CreateDirectory(root);
+            File.WriteAllText(unwritableDir, "not a directory"); // 占位文件，目录创建会失败
+
+            var svc = new SettingsService(null, unwritableDir, fallback);
+            AssertEqual(fallback, svc.ActiveFilePath, "不可写时活动路径应为 fallback");
+
+            var s = new AppSettings { Role = RunRole.Master, AutoUpdateEnabled = true };
+            Assert(svc.Save(s), "保存到 fallback 应成功");
+
+            var loaded = svc.Load();
+            AssertEqual(true, loaded.AutoUpdateEnabled, "重开后自动升级开关必须读回 true");
+            AssertEqual(RunRole.Master, loaded.Role, "重开后角色必须读回");
+
+            // 应用目录可写时仍优先用应用目录（便携版场景）。
+            var writableDir = Path.Combine(root, "writable-app-dir");
+            var svc2 = new SettingsService(null, writableDir, Path.Combine(root, "fallback2", "settings.json"));
+            AssertEqual(Path.Combine(writableDir, "settings.json"), svc2.ActiveFilePath,
+                "可写时活动路径应为应用目录");
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
         await Task.CompletedTask;
     }
 

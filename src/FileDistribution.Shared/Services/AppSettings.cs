@@ -426,26 +426,56 @@ public sealed class SettingsService
 
     private readonly LogService? _log;
 
+    /// <summary>
+    /// 本次运行实际读写的配置文件。应用目录可写时用它（配置随程序携带），
+    /// 不可写时用 %AppData% 兜底。读写必须锁定同一个文件：安装版程序位于
+    /// Program Files（普通权限不可写），若保存进兜底文件、加载却读应用目录的
+    /// 旧配置，用户勾选的开关就会出现“保存不了”。
+    /// </summary>
+    private readonly string _activeFilePath;
+    private readonly string _directory;
+    private readonly string _fallbackFilePath;
+
     public SettingsService(LogService? log = null)
+        : this(log, AppContext.BaseDirectory,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "FileDistribution", FileName))
+    {
+    }
+
+    /// <summary>可注入路径的构造，供回归测试模拟“应用目录不可写”场景。</summary>
+    public SettingsService(LogService? log, string directory, string fallbackFilePath)
     {
         _log = log;
+        _directory = directory;
+        _fallbackFilePath = fallbackFilePath;
+        _activeFilePath = IsWritable(FilePath) ? FilePath : FallbackFilePath;
+        if (_activeFilePath != FilePath)
+        {
+            _log?.Warn($"应用目录不可写，配置统一读写到：{_activeFilePath}");
+        }
     }
 
     /// <summary>配置保存在应用所在目录，与程序一起携带。</summary>
-    public string Directory { get; } = AppContext.BaseDirectory;
+    public string Directory => _directory;
 
     public string FilePath => Path.Combine(Directory, FileName);
 
     /// <summary>应用目录不可写时的兜底位置。</summary>
-    public string FallbackFilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "FileDistribution", FileName);
+    public string FallbackFilePath => _fallbackFilePath;
+
+    /// <summary>本次运行实际使用的配置文件路径。</summary>
+    public string ActiveFilePath => _activeFilePath;
 
     public bool Exists => File.Exists(FilePath) || File.Exists(FallbackFilePath);
 
     public AppSettings Load()
     {
-        foreach (var path in new[] { FilePath, FallbackFilePath })
+        // 优先读实际写入的路径，再读另一处兼容历史配置；两者都缺失才用默认配置。
+        // 顺序必须与 Save 一致，否则安装版（应用目录不可写）保存后重开会读回旧值。
+        var first = _activeFilePath;
+        var second = first == FilePath ? FallbackFilePath : FilePath;
+        foreach (var path in new[] { first, second })
         {
             try
             {
@@ -497,19 +527,54 @@ public sealed class SettingsService
 
         lock (SaveGate)
         {
-            if (TryWriteAtomic(FilePath, json, out var error))
+            // 优先写与 Load 相同的实际路径，确保“保存后能读回来”。
+            if (TryWriteAtomic(_activeFilePath, json, out var error))
             {
                 return true;
             }
 
-            _log?.Warn($"应用目录无法写入配置（{error}），改存到 {FallbackFilePath}。");
+            // 运行中权限发生变化时的兜底：写另一处，Load 的 second 顺序也能读回。
+            var other = _activeFilePath == FilePath ? FallbackFilePath : FilePath;
+            _log?.Warn($"实际配置路径无法写入（{error}），改存到 {other}。");
 
-            if (TryWriteAtomic(FallbackFilePath, json, out error))
+            if (TryWriteAtomic(other, json, out error))
             {
                 return true;
             }
 
             _log?.Error($"保存配置失败：{error}");
+            return false;
+        }
+    }
+
+    /// <summary>用一次探针写入判断目录是否可写，决定配置落在应用目录还是 %AppData%。</summary>
+    private static bool IsWritable(string path)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(directory))
+        {
+            return false;
+        }
+
+        var probe = Path.Combine(directory, $".write-probe-{Guid.NewGuid():N}");
+        try
+        {
+            System.IO.Directory.CreateDirectory(directory);
+            File.WriteAllText(probe, string.Empty);
+            File.Delete(probe);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try
+            {
+                File.Delete(probe);
+            }
+            catch
+            {
+                // 忽略探针清理失败。
+            }
+
             return false;
         }
     }
