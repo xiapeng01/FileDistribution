@@ -13,6 +13,7 @@ using FileDistribution.Core.Protocol;
 using FileDistribution.Core.Slave;
 using FileDistribution.Services;
 using FileDistribution.Update;
+using Codec = FileDistribution.Core.Remote.RdScreenFrameCodec;
 
 namespace UpdateTests;
 
@@ -30,6 +31,7 @@ static class Program
 {
     static int passed, failed;
     static readonly List<string> failures = new();
+    static string? _filter;
 
     [STAThread]
     static async Task<int> Main(string[] args)
@@ -48,6 +50,10 @@ static class Program
             }
         }
 
+        _filter = args.Length > 0 && args[0].StartsWith("--only:", StringComparison.OrdinalIgnoreCase)
+            ? args[0]["--only:".Length..]
+            : null;
+
         try
         {
             await Run("update_tag_normalization", UpdateTagNormalization);
@@ -59,6 +65,11 @@ static class Program
             await Run("update_settings_read_write_same_path", UpdateSettingsReadWriteSamePath);
             await Run("active_slave_connection_chain", ActiveSlaveConnectionChain);
             await Run("active_slave_preempts_connect_attempt", ActiveSlavePreemptsConnectAttempt);
+            await Run("rd_session_crypto_isolation", RdSessionCryptoIsolation);
+            await Run("rd_frame_aes_gcm_auth", RdFrameAesGcmAuth);
+            await Run("rd_screen_frame_tiled_codec", RdScreenFrameTiledCodec);
+            await Run("rd_frame_decoder_delta_and_cursor", RdFrameDecoderDeltaAndCursor);
+            await Run("rd_udp_receiver_auth", RdUdpReceiverAuth);
             await Run("update_config_not_overwritten", UpdateConfigNotOverwritten);
             await Run("update_zip_upgrade_chain", UpdateZipUpgradeChain);
             await Run("update_helper_upgrade_chain", UpdateHelperUpgradeChain);
@@ -104,6 +115,11 @@ static class Program
 
     static async Task Run(string name, Func<Task> test)
     {
+        if (_filter is not null && !name.Contains(_filter, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         try
         {
             await test();
@@ -634,5 +650,205 @@ static class Program
             AssertEqual(64, hash.Length, $"{name} 校验和长度");
             Assert(hash.All(c => "0123456789abcdef".Contains(c)), $"{name} 校验和含非十六进制字符");
         }
+    }
+
+    // ---------- 远程桌面安全与分块增量 ----------
+
+    static Task RdSessionCryptoIsolation()
+    {
+        var nonce1 = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        var nonce2 = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        AssertEqual(8, nonce1.Length, "nonce 长度");
+        Assert(!nonce1.SequenceEqual(nonce2), "两次随机 nonce 不应相同");
+
+        var key1 = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("secret", nonce1);
+        var key1Again = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("secret", nonce1);
+        var key2 = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("secret", nonce2);
+        var keyWrong = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("other", nonce1);
+        Assert(key1.SequenceEqual(key1Again), "相同访问密钥与 nonce 应派生相同会话密钥");
+        Assert(!key1.SequenceEqual(key2), "不同会话 nonce 应派生不同会话密钥");
+        Assert(!key1.SequenceEqual(keyWrong), "不同访问密钥应派生不同会话密钥");
+        AssertEqual(32, key1.Length, "AES-256 会话密钥长度");
+
+        var iv1 = FileDistribution.Core.Remote.RdSessionCrypto.BuildIv(nonce1, 1, 0);
+        var iv2 = FileDistribution.Core.Remote.RdSessionCrypto.BuildIv(nonce1, 1, 1);
+        var iv3 = FileDistribution.Core.Remote.RdSessionCrypto.BuildIv(nonce1, 2, 0);
+        Assert(!iv1.SequenceEqual(iv2) && !iv1.SequenceEqual(iv3) && !iv2.SequenceEqual(iv3),
+            "每个分片的 GCM IV 必须唯一");
+        return Task.CompletedTask;
+    }
+
+    static Task RdFrameAesGcmAuth()
+    {
+        var nonce = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        var key = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("access-key", nonce);
+        var payload = new byte[70000];
+        new Random(42).NextBytes(payload); // 超过单包上限，触发多分片
+
+        var packets = FileDistribution.Core.Remote.RdFrame.Encode(7, 123, payload, 1920, 1080,
+            nonce, key, FileDistribution.Core.Remote.RdScreenFrameCodec.FormatTiled);
+        Assert(packets.Count > 1, "超过 60000 字节的画面必须分片");
+        AssertEqual(FileDistribution.Core.Remote.RdScreenFrameCodec.FormatTiled, packets[0][11], "帧头格式版本");
+
+        var assembled = new List<byte>();
+        foreach (var packet in packets)
+        {
+            Assert(FileDistribution.Core.Remote.RdFrame.TryParse(packet, out var header), "帧头解析失败");
+            AssertEqual(7, (int)header.SessionId, "会话号");
+            AssertEqual(123, (int)header.FrameNo, "帧号");
+            AssertEqual(1920, header.Width, "画面宽");
+            Assert(FileDistribution.Core.Remote.RdFrame.TryDecrypt(packet, header, key, nonce, out var plain),
+                "合法分片应通过 AES-GCM 认证");
+            assembled.AddRange(plain);
+        }
+
+        Assert(assembled.SequenceEqual(payload), "重组后的画面数据应与原始负载一致");
+
+        var first = packets[0];
+        Assert(FileDistribution.Core.Remote.RdFrame.TryParse(first, out var h0), "首包解析失败");
+        var tampered = (byte[])first.Clone();
+        tampered[^1] ^= 0x01; // 篡改 GCM 标签
+        Assert(!FileDistribution.Core.Remote.RdFrame.TryDecrypt(tampered, h0, key, nonce, out _),
+            "篡改认证标签必须被拒绝");
+
+        var tamperedAad = (byte[])first.Clone();
+        tamperedAad[12] ^= 0x01; // 篡改帧头（AAD）
+        Assert(FileDistribution.Core.Remote.RdFrame.TryParse(tamperedAad, out var hAad), "篡改头解析失败");
+        Assert(!FileDistribution.Core.Remote.RdFrame.TryDecrypt(tamperedAad, hAad, key, nonce, out _),
+            "篡改帧头 AAD 必须被拒绝");
+
+        var wrongNonce = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        Assert(!FileDistribution.Core.Remote.RdFrame.TryDecrypt(first, h0, key, wrongNonce, out _),
+            "nonce 不匹配必须被拒绝");
+        Assert(!FileDistribution.Core.Remote.RdFrame.TryDecrypt(first, h0,
+            FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("wrong", nonce), nonce, out _),
+            "错误会话密钥必须被拒绝");
+        return Task.CompletedTask;
+    }
+
+    static Task RdScreenFrameTiledCodec()
+    {
+        var tiles = new List<(int, byte[])>
+        {
+            (0, new byte[] { 0xFF, 0xD8, 0x01 }),
+            (6, new byte[] { 0xFF, 0xD8, 0x02, 0x03 })
+        };
+        var full = Codec.Encode(1024, 768, 256, 4, 3, true, 0.25, 0.75, tiles);
+        Assert(Codec.TryParse(full, out var frame) && frame is not null, "分块帧解析失败");
+        AssertEqual(1024, frame!.Width, "画面宽");
+        AssertEqual(768, frame.Height, "画面高");
+        Assert(frame.IsKeyFrame, "关键帧标志");
+        AssertEqual(2, frame.Tiles.Count, "脏分块数");
+        AssertEqual(6, frame.Tiles[1].Index, "分块序号");
+        Assert(Math.Abs(frame.CursorX - 0.25) < 0.001 && Math.Abs(frame.CursorY - 0.75) < 0.001,
+            "远端光标归一化坐标");
+
+        var cursorOnly = Codec.Encode(1024, 768, 256, 4, 3, false, -1, -1, []);
+        Assert(Codec.TryParse(cursorOnly, out var cursorFrame) && cursorFrame is not null, "光标帧解析失败");
+        AssertEqual(0, cursorFrame!.Tiles.Count, "光标帧不携带分块");
+        Assert(!cursorFrame.IsKeyFrame, "光标帧不是关键帧");
+        Assert(cursorFrame.CursorX < 0 && cursorFrame.CursorY < 0, "无光标 sentinel");
+
+        Assert(!Codec.TryParse([1, 2, 3], out _), "非法短负载应被拒绝");
+        var bad = (byte[])full.Clone();
+        bad[Codec.HeaderLength + 2] = 0xFF; // 破坏首个分块的 JPEG 长度（越界）
+        bad[Codec.HeaderLength + 3] = 0xFF;
+        Assert(!Codec.TryParse(bad, out _), "越界分块长度应被拒绝");
+        return Task.CompletedTask;
+    }
+
+    static Task RdFrameDecoderDeltaAndCursor()
+    {
+        using var decoder = new FileDistribution.Core.Remote.RdFrameDecoder();
+        var firstTile = MakeSolidJpeg(24, 24, System.Drawing.Color.Red);
+        var secondTile = MakeSolidJpeg(24, 24, System.Drawing.Color.Blue);
+
+        var key = Codec.Encode(48, 24, 24, 2, 1, true, 0.5, 0.5, [(0, firstTile)]);
+        using (var bitmap = decoder.Decode(key, out var bytes))
+        {
+            Assert(bitmap is not null, "关键帧解码失败");
+            AssertEqual(48, bitmap!.Width, "画布宽");
+            AssertEqual(24, bitmap.Height, "画布高");
+            Assert(bytes > 0, "负载字节数");
+        }
+
+        var delta = Codec.Encode(48, 24, 24, 2, 1, false, 0.75, 0.25, [(1, secondTile)]);
+        using (var bitmap = decoder.Decode(delta, out _))
+        {
+            Assert(bitmap is not null, "增量帧解码失败");
+            // 左侧沿用关键帧红色块，右侧替换为蓝色块（JPEG 有损，按通道近似判断）。
+            AssertColorNear(System.Drawing.Color.Red, bitmap!.GetPixel(5, 5), "未变化分块应保持");
+            AssertColorNear(System.Drawing.Color.Blue, bitmap.GetPixel(30, 5), "脏分块应更新");
+        }
+
+        decoder.Reset();
+        Assert(decoder.Decode(delta, out _) is null, "Reset 后增量帧不应在空画布上合成");
+        return Task.CompletedTask;
+    }
+
+    static void AssertColorNear(System.Drawing.Color expected, System.Drawing.Color actual, string what)
+    {
+        Assert(Math.Abs(expected.R - actual.R) <= 8 && Math.Abs(expected.G - actual.G) <= 8 &&
+               Math.Abs(expected.B - actual.B) <= 8,
+            $"{what}：期望 {expected}，实际 {actual}");
+    }
+
+    static byte[] MakeSolidJpeg(int width, int height, System.Drawing.Color color)
+    {
+        using var bitmap = new System.Drawing.Bitmap(width, height,
+            System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        using (var g = System.Drawing.Graphics.FromImage(bitmap))
+        {
+            g.Clear(color);
+        }
+
+        using var ms = new MemoryStream();
+        bitmap.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
+        return ms.ToArray();
+    }
+
+    static async Task RdUdpReceiverAuth()
+    {
+        var nonce = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        var key = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("udp-access", nonce);
+        await using var receiver = new FileDistribution.Core.Remote.RdUdpReceiver(0);
+        var frameReceived = new TaskCompletionSource<(int W, int H, byte[] Payload)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.FrameReceived += (_, w, h, data) => frameReceived.TrySetResult((w, h, data));
+        receiver.Faulted += msg => Console.WriteLine("      [诊断] " + msg);
+        receiver.RegisterSession(9, key, nonce, IPAddress.Loopback);
+        receiver.Start();
+
+        using var client = new UdpClient(AddressFamily.InterNetwork);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, receiver.Port);
+        var good = FileDistribution.Core.Remote.RdFrame.Encode(9, 1,
+            [0xFF, 0xD8, 0xAA, 0xBB], 640, 360, nonce, key,
+            FileDistribution.Core.Remote.RdScreenFrameCodec.FormatTiled)[0];
+        await client.SendAsync(good, endpoint);
+        var received = await frameReceived.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        AssertEqual(640, received.W, "接收画面宽");
+        AssertEqual(360, received.H, "接收画面高");
+        Assert(received.Payload.SequenceEqual(new byte[] { 0xFF, 0xD8, 0xAA, 0xBB }), "解密负载一致");
+
+        // 篡改一帧：接收端必须拒绝，且不再触发 FrameReceived。
+        var other = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.FrameReceived += (_, _, _, _) => other.TrySetResult(true);
+        var tampered = (byte[])good.Clone();
+        tampered[^1] ^= 0x80;
+        await client.SendAsync(tampered, endpoint);
+        Assert(!await OccurredAsync(other.Task, 300), "篡改帧不应触发画面事件");
+
+        receiver.UnregisterSession(9);
+        var afterUnregister = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.FrameReceived += (_, _, _, _) => afterUnregister.TrySetResult(true);
+        await client.SendAsync(good, endpoint);
+        Assert(!await OccurredAsync(afterUnregister.Task, 300), "已注销会话的帧必须被忽略");
+    }
+
+    /// <summary>等待指定时间内信号是否出现；超时返回 false。</summary>
+    static async Task<bool> OccurredAsync(Task signal, int timeoutMs)
+    {
+        var completed = await Task.WhenAny(signal, Task.Delay(timeoutMs)).ConfigureAwait(false);
+        return completed == signal;
     }
 }

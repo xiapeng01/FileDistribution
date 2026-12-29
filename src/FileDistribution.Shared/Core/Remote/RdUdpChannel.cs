@@ -13,8 +13,10 @@ public sealed class RdUdpReceiver : IAsyncDisposable
     private readonly UdpClient _udp;
     private readonly CancellationTokenSource _cts = new();
     private readonly Dictionary<ushort, Reassembly> _pending = new();
+    private readonly Dictionary<ushort, SessionAuth> _sessions = new();
     private readonly SemaphoreSlim _pendingLock = new(1, 1);
     private Task? _loop;
+    private long _lastAuthWarnTicks;
 
     /// <summary>统计窗口内的完整帧数、丢帧数与字节数（由接收循环更新）。</summary>
     private long _receivedFrames;
@@ -63,6 +65,34 @@ public sealed class RdUdpReceiver : IAsyncDisposable
         return stats;
     }
 
+    /// <summary>登记一个远程桌面会话的加密密钥、nonce 与从站来源地址。</summary>
+    public void RegisterSession(ushort sessionId, byte[] key, byte[] nonce, IPAddress? expectedAddress)
+    {
+        lock (_sessions)
+        {
+            _sessions[sessionId] = new SessionAuth(key, nonce, expectedAddress);
+        }
+
+        lock (_pendingLock)
+        {
+            _pending.Remove(sessionId);
+        }
+    }
+
+    /// <summary>会话关闭后注销密钥与重组状态。</summary>
+    public void UnregisterSession(ushort sessionId)
+    {
+        lock (_sessions)
+        {
+            _sessions.Remove(sessionId);
+        }
+
+        lock (_pendingLock)
+        {
+            _pending.Remove(sessionId);
+        }
+    }
+
     /// <summary>启动接收循环。</summary>
     public void Start()
     {
@@ -81,8 +111,31 @@ public sealed class RdUdpReceiver : IAsyncDisposable
                     continue;
                 }
 
-                var payload = new byte[header.PayloadLength];
-                received.Buffer.AsSpan(RdFrame.HeaderSize, header.PayloadLength).CopyTo(payload);
+                SessionAuth? auth;
+                lock (_sessions)
+                {
+                    _sessions.TryGetValue(header.SessionId, out auth);
+                }
+
+                if (auth is null)
+                {
+                    continue;
+                }
+
+                // 来源地址必须与 TCP 会话的对端一致，防止局域网内其它主机把帧注进画面。
+                if (auth.ExpectedAddress is not null &&
+                    !auth.ExpectedAddress.Equals(received.RemoteEndPoint.Address))
+                {
+                    WarnAuthOnce($"拒绝来源不匹配的远程桌面帧：期望 {auth.ExpectedAddress}，实际 {received.RemoteEndPoint.Address}");
+                    continue;
+                }
+
+                if (!RdFrame.TryDecrypt(received.Buffer.AsSpan(0, RdFrame.HeaderSize + header.PayloadLength
+                        + RdSessionCrypto.TagSize), header, auth.Key, auth.Nonce, out var payload))
+                {
+                    WarnAuthOnce($"拒绝认证失败的远程桌面帧（会话 {header.SessionId}）");
+                    continue;
+                }
 
                 var completed = await AcceptFragmentAsync(header, payload, cancellationToken).ConfigureAwait(false);
                 if (completed is not null)
@@ -198,6 +251,18 @@ public sealed class RdUdpReceiver : IAsyncDisposable
         }
     }
 
+    private void WarnAuthOnce(string message)
+    {
+        var now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastAuthWarnTicks) < 2000)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _lastAuthWarnTicks, now);
+        Faulted?.Invoke(message);
+    }
+
     public async ValueTask DisposeAsync()
     {
         try
@@ -226,6 +291,8 @@ public sealed class RdUdpReceiver : IAsyncDisposable
         _pendingLock.Dispose();
     }
 
+    private sealed record SessionAuth(byte[] Key, byte[] Nonce, IPAddress? ExpectedAddress);
+
     private sealed class Reassembly
     {
         public Dictionary<ushort, byte[]> Parts { get; } = new();
@@ -252,12 +319,16 @@ public sealed class RdUdpSender : IAsyncDisposable
 {
     private readonly UdpClient _udp;
     private readonly IPEndPoint _masterEndPoint;
+    private readonly byte[] _nonce;
+    private readonly byte[] _key;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private ushort _frameNo;
 
-    public RdUdpSender(IPEndPoint masterEndPoint)
+    public RdUdpSender(IPEndPoint masterEndPoint, byte[] nonce, byte[] key)
     {
         _masterEndPoint = masterEndPoint;
+        _nonce = nonce;
+        _key = key;
         _udp = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = false };
     }
 
@@ -271,7 +342,10 @@ public sealed class RdUdpSender : IAsyncDisposable
         }
 
         var frameNo = unchecked(_frameNo++);
-        var packets = RdFrame.Encode(sessionId, frameNo, payload, width, height);
+        var format = payload.Length > 0 && payload[0] == RdScreenFrameCodec.FormatTiled
+            ? RdScreenFrameCodec.FormatTiled
+            : RdScreenFrameCodec.FormatLegacyJpeg;
+        var packets = RdFrame.Encode(sessionId, frameNo, payload, width, height, _nonce, _key, format);
 
         await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try

@@ -606,6 +606,25 @@ public sealed class SlaveAgent : IAsyncDisposable
             return;
         }
 
+        // 画面通道使用每次会话独立的 AES-GCM 密钥：nonce 由主站经可靠的 rdOpen 下发。
+        // 老版本主站不带 nonce，为了不把桌面明文发到 UDP 上，这里直接拒绝开启推流。
+        byte[] nonce;
+        try
+        {
+            nonce = string.IsNullOrWhiteSpace(message.RdSessionNonce)
+                ? throw new InvalidDataException("主站未下发画面通道会话密钥。")
+                : Convert.FromBase64String(message.RdSessionNonce!);
+            if (nonce.Length != RdSessionCrypto.NonceSize)
+            {
+                throw new InvalidDataException($"画面通道会话 nonce 长度无效（{nonce.Length}）。");
+            }
+        }
+        catch (Exception ex) when (ex is FormatException or InvalidDataException)
+        {
+            _log.Warn($"远程桌面推流未启动：{ex.Message}");
+            return;
+        }
+
         _rdSessionId = (ushort)Math.Clamp(message.RdSessionId, 1, ushort.MaxValue);
 
         // 4/5 为自动档位：从站按实际采集+编码耗时在候选预设间升降档。
@@ -620,7 +639,8 @@ public sealed class SlaveAgent : IAsyncDisposable
             return;
         }
 
-        var sender = new RdUdpSender(new IPEndPoint(masterAddress, _masterRdPort));
+        var key = RdSessionCrypto.DeriveKey(_accessKey, nonce);
+        var sender = new RdUdpSender(new IPEndPoint(masterAddress, _masterRdPort), nonce, key);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         _rdSender = sender;
@@ -652,7 +672,7 @@ public sealed class SlaveAgent : IAsyncDisposable
                         _rdQuality = preset;
                         try
                         {
-                            await sender.SendFrameAsync(_rdSessionId, frame.Jpeg, frame.Width, frame.Height,
+                            await sender.SendFrameAsync(_rdSessionId, frame.Payload, frame.Width, frame.Height,
                                 cts.Token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException)

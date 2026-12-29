@@ -223,6 +223,12 @@ public sealed class Envelope
     public int RdSessionId { get; set; }
 
     /// <summary>
+    /// 远程桌面会话 nonce（Base64，主站 → 从站，随 rdOpen 下发）。
+    /// 双方据此派生 AES-GCM 会话密钥，用于认证加密 UDP 画面帧。
+    /// </summary>
+    public string? RdSessionNonce { get; set; }
+
+    /// <summary>
     /// 剪贴板同步开关（主站 → 从站，走 clipSyncMode 消息）。
     ///
     /// 单独用字段而不是复用 Accepted：Accepted 在握手应答里表示"是否接受连接"，

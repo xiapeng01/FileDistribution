@@ -1,6 +1,12 @@
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
+using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using FileDistribution.Common;
 using FileDistribution.Core.Input;
@@ -25,6 +31,25 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     private long _lastFrameTicks;
 
     private BitmapSource? _frame;
+
+    /// <summary>分块画面合成器：在后台线程维护画布、合并脏块并绘制远端光标。</summary>
+    private readonly RdFrameDecoder _decoder = new();
+
+    /// <summary>解码队列：有界且丢弃最旧帧，保证丢帧时不会积压延迟。</summary>
+    private readonly Channel<PendingFrame> _frameQueue = Channel.CreateBounded<PendingFrame>(
+        new BoundedChannelOptions(4) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
+
+    private CancellationTokenSource? _decodeCts;
+    private Task? _decodeTask;
+
+    /// <summary>输入队列：合并过时的鼠标移动，按序发送，避免高频 WM_MOUSEMOVE 造成逐条 TCP 小帧。</summary>
+    private readonly LinkedList<RdInputEvent> _inputQueue = new();
+    private readonly object _inputGate = new();
+    private readonly SemaphoreSlim _inputSignal = new(0);
+    private CancellationTokenSource? _inputCts;
+    private Task? _inputTask;
+    private volatile bool _inputStopping;
+
     private string _statusText = "正在连接…";
     private string _infoText = string.Empty;
     /// <summary>当前画质档位：默认「低」，与 <see cref="RdQualityPreset.Default"/> 保持一致。</summary>
@@ -307,9 +332,11 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     {
         _server.RemoteDesktopFrameReceived -= OnFrameReceived;
         _server.RemoteDesktopSessionChanged -= OnSessionChanged;
+        StopDecodeLoop();
 
-        // 关闭前释放仍按住的键。
+        // 关闭前释放仍按住的键，随后把输入队列排空再停循环。
         ReleaseHeldKeys();
+        StopInputLoop();
 
         try
         {
@@ -324,6 +351,8 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     /// <summary>开启会话并订阅画面事件。</summary>
     public async Task StartAsync()
     {
+        StartInputLoop();
+        StartDecodeLoop();
         _server.RemoteDesktopFrameReceived += OnFrameReceived;
         _server.RemoteDesktopSessionChanged += OnSessionChanged;
 
@@ -353,8 +382,48 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         await ApplyClipboardSyncAsync(_clipboardSyncEnabled).ConfigureAwait(false);
     }
 
-    /// <summary>收到一帧画面。</summary>
-    private void OnFrameReceived(ushort sessionId, SlaveConnection slave, int width, int height, byte[] jpeg)
+    private void StartDecodeLoop()
+    {
+        if (_decodeTask is not null)
+        {
+            return;
+        }
+
+        _decodeCts = new CancellationTokenSource();
+        _decodeTask = Task.Run(() => DecodeLoopAsync(_decodeCts.Token), CancellationToken.None);
+    }
+
+    private void StopDecodeLoop()
+    {
+        var cts = _decodeCts;
+        _decodeCts = null;
+        _frameQueue.Writer.TryComplete();
+
+        try
+        {
+            cts?.Cancel();
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        try
+        {
+            _decodeTask?.Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        _decodeTask = null;
+        cts?.Dispose();
+        _decoder.Dispose();
+    }
+
+    /// <summary>收到一帧画面：只入队，解码/合成/光标绘制全部在后台线程完成。</summary>
+    private void OnFrameReceived(ushort sessionId, SlaveConnection slave, int width, int height, byte[] payload)
     {
         // 用主站侧的权威会话号判断，避免本地副本尚未赋值时把首帧丢掉。
         if (sessionId != _server.GetRdSessionId(_slave) || !ReferenceEquals(slave, _slave))
@@ -362,43 +431,83 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             return;
         }
 
-        UiDispatcher.Post(() =>
-        {
-            try
-            {
-                Frame = DecodeJpeg(jpeg);
-
-                _frameBytes = jpeg.Length;
-                UpdateFps();
-                InfoText = $"{width}×{height} · {_frameBytes / 1024.0:F0} KB/帧 · {_fps:F1} fps";
-                StatusText = "画面接收正常";
-            }
-            catch (Exception ex)
-            {
-                StatusText = $"画面解码失败：{ex.Message}";
-                _log.Warn($"解码 {_slave.DisplayName} 的远程桌面画面失败：{ex.Message}");
-            }
-        });
+        _frameQueue.Writer.TryWrite(new PendingFrame(sessionId, width, height, payload));
     }
 
-    /// <summary>
-    /// 把一帧 JPEG 解码为可显示的位图。
-    ///
-    /// 注意：解码器只能对"含有效 JPEG 数据"的流创建——用空流创建会抛
-    /// <c>NotSupportedException</c>（"未找到适用于完成此操作的图像处理组件。"），
-    /// 因此这里用局部变量构造，绝不放在字段初始化器里。
-    ///
-    /// 解码后立即 <c>Freeze()</c>，让位图脱离解码器与流独立存在，
-    /// 之后即可释放流并避免跨线程访问问题。
-    /// </summary>
-    private static BitmapSource? DecodeJpeg(byte[] jpeg)
+    private async Task DecodeLoopAsync(CancellationToken cancellationToken)
     {
-        using var stream = new MemoryStream(jpeg, writable: false);
-        var decoder = new JpegBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        var frame = decoder.Frames[0];
-        frame.Freeze();
-        return frame;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var item = await _frameQueue.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                using var snapshot = _decoder.Decode(item.Payload, out var bytes);
+                if (snapshot is null)
+                {
+                    continue;
+                }
+
+                BitmapSource? bitmap;
+                try
+                {
+                    bitmap = ToBitmapSource(snapshot);
+                }
+                catch (Exception ex)
+                {
+                    UiDispatcher.Post(() =>
+                    {
+                        StatusText = $"画面解码失败：{ex.Message}";
+                    });
+                    _log.Warn($"解码 {_slave.DisplayName} 的远程桌面画面失败：{ex.Message}");
+                    continue;
+                }
+
+                UiDispatcher.Post(() =>
+                {
+                    if (item.SessionId != _server.GetRdSessionId(_slave))
+                    {
+                        return;
+                    }
+
+                    Frame = bitmap;
+                    _frameBytes = bytes;
+                    UpdateFps();
+                    InfoText = $"{item.Width}×{item.Height} · {_frameBytes / 1024.0:F0} KB/帧 · {_fps:F1} fps";
+                    StatusText = "画面接收正常";
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常停止。
+        }
+        catch (ChannelClosedException)
+        {
+            // 正常停止。
+        }
     }
+
+    /// <summary>把 GDI 位图转换为冻结的 WPF 位图；转换后立即释放 HBitmap 句柄。</summary>
+    private static BitmapSource ToBitmapSource(Bitmap bitmap)
+    {
+        var handle = bitmap.GetHbitmap();
+        try
+        {
+            var source = Imaging.CreateBitmapSourceFromHBitmap(handle, IntPtr.Zero, Int32Rect.Empty,
+                BitmapSizeOptions.FromEmptyOptions());
+            source.Freeze();
+            return source;
+        }
+        finally
+        {
+            DeleteObject(handle);
+        }
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
+
+    private readonly record struct PendingFrame(ushort SessionId, int Width, int Height, byte[] Payload);
 
     /// <summary>更新帧率统计（按实际到达间隔做指数平滑）。</summary>
     private void UpdateFps()
@@ -428,8 +537,11 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         if (opened)
         {
             _sessionId = sessionId;
+            _decoder.Reset();
             return;
         }
+
+        _decoder.Reset();
 
         // 切换画质时会先关旧会话再开新会话，此时不应提示"会话已结束"。
         if (_switchingSession)
@@ -512,19 +624,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             return;
         }
 
-        _ = SendTextAsync(text);
-    }
-
-    private async Task SendTextAsync(string text)
-    {
-        try
-        {
-            await _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.TextEvent(text)).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _log.Warn($"发送文本失败：{ex.Message}");
-        }
+        EnqueueInput(RdInputEvent.TextEvent(text));
     }
 
     /// <summary>转发一个鼠标/键盘事件到从站。</summary>
@@ -535,7 +635,128 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             return;
         }
 
-        _ = _server.SendRemoteDesktopInputAsync(_slave, input);
+        EnqueueInput(input);
+    }
+
+    private void StartInputLoop()
+    {
+        if (_inputTask is not null)
+        {
+            return;
+        }
+
+        _inputStopping = false;
+        _inputCts = new CancellationTokenSource();
+        _inputTask = Task.Run(() => InputLoopAsync(_inputCts.Token), CancellationToken.None);
+    }
+
+    private void StopInputLoop()
+    {
+        _inputStopping = true;
+        _inputSignal.Release();
+
+        try
+        {
+            _inputTask?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        _inputTask = null;
+        _inputCts?.Dispose();
+        _inputCts = null;
+        _inputSignal.Dispose();
+    }
+
+    private void EnqueueInput(RdInputEvent input)
+    {
+        if (_inputStopping)
+        {
+            return;
+        }
+
+        lock (_inputGate)
+        {
+            // 连续鼠标移动只保留最新位置：旧坐标已无意义，合并后显著降低 TCP 帧数。
+            if (input.Type == RdInputTypes.Move && _inputQueue.Last is { Value.Type: RdInputTypes.Move } last)
+            {
+                last.Value = input;
+            }
+            else
+            {
+                _inputQueue.AddLast(input);
+            }
+        }
+
+        try
+        {
+            _inputSignal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 窗口正在关闭。
+        }
+    }
+
+    private async Task InputLoopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await _inputSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                // 鼠标移动给 6ms 合并窗口；按键/点击不等待，保持操作即时响应。
+                var trailingMove = false;
+                lock (_inputGate)
+                {
+                    trailingMove = _inputQueue.Last?.Value.Type == RdInputTypes.Move;
+                }
+
+                if (trailingMove && !_inputStopping)
+                {
+                    await Task.Delay(6, cancellationToken).ConfigureAwait(false);
+                }
+
+                List<RdInputEvent> batch;
+                lock (_inputGate)
+                {
+                    batch = new List<RdInputEvent>(_inputQueue);
+                    _inputQueue.Clear();
+                }
+
+                // 消费唤醒信号，避免循环空转。
+                while (_inputSignal.Wait(0))
+                {
+                }
+
+                foreach (var input in batch)
+                {
+                    await _server.SendRemoteDesktopInputAsync(_slave, input, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (_inputStopping)
+                {
+                    lock (_inputGate)
+                    {
+                        if (_inputQueue.Count == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常停止。
+        }
+        catch (ObjectDisposedException)
+        {
+            // 正常停止。
+        }
     }
 
     /// <summary>
@@ -552,7 +773,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         }
 
         _heldKeys[virtualKey] = extended;
-        _ = _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.KeyEvent(virtualKey, true, extended));
+        EnqueueInput(RdInputEvent.KeyEvent(virtualKey, true, extended));
     }
 
     /// <summary>
@@ -571,7 +792,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         }
 
         // 抬起必须沿用按下时的扩展标志，保证远端释放的是同一个键。
-        _ = _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.KeyEvent(virtualKey, false, wasExtended || extended));
+        EnqueueInput(RdInputEvent.KeyEvent(virtualKey, false, wasExtended || extended));
         return true;
     }
 
@@ -585,7 +806,7 @@ public sealed class RemoteDesktopViewModel : ObservableObject
 
         foreach (var (virtualKey, extended) in _heldKeys)
         {
-            _ = _server.SendRemoteDesktopInputAsync(_slave, RdInputEvent.KeyEvent(virtualKey, false, extended));
+            EnqueueInput(RdInputEvent.KeyEvent(virtualKey, false, extended));
         }
 
         _heldKeys.Clear();

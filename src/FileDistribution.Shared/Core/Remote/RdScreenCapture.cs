@@ -5,43 +5,50 @@ using System.Runtime.InteropServices;
 
 namespace FileDistribution.Core.Remote;
 
-/// <summary>采集到的一帧画面。</summary>
+/// <summary>采集到的一帧画面（v2 分块增量格式，兼容老版本整帧 JPEG）。</summary>
 public sealed class RdCapturedFrame
 {
-    public RdCapturedFrame(byte[] jpeg, int width, int height)
+    public RdCapturedFrame(byte[] payload, int width, int height, byte format, int dirtyTiles)
     {
-        Jpeg = jpeg;
+        Payload = payload;
         Width = width;
         Height = height;
+        Format = format;
+        DirtyTiles = dirtyTiles;
     }
 
-    /// <summary>JPEG 数据（已按压缩率编码）。</summary>
-    public byte[] Jpeg { get; }
+    /// <summary>编码后的帧负载（分块增量帧或整帧 JPEG）。</summary>
+    public byte[] Payload { get; }
 
     /// <summary>画面宽度（像素，缩放后的尺寸）。</summary>
     public int Width { get; }
 
     /// <summary>画面高度（像素，缩放后的尺寸）。</summary>
     public int Height { get; }
+
+    /// <summary>负载格式版本（见 <see cref="RdScreenFrameCodec"/>）。</summary>
+    public byte Format { get; }
+
+    /// <summary>本帧携带的脏分块数量（0 表示仅光标变化）。</summary>
+    public int DirtyTiles { get; }
 }
 
 /// <summary>
-/// 桌面画面采集器（从站侧）：抓取整个虚拟桌面，按缩放比例缩小后编码为 JPEG。
+/// 桌面画面采集器（从站侧）：抓取整个虚拟桌面，按缩放比例缩小后做分块脏检测，
+/// 仅对变化的 256×256 分块做 JPEG 编码，并附带远端光标归一化坐标。
 ///
 /// 注意：
 /// 1. 必须使用整个虚拟桌面（多显示器）而非单个屏幕，否则跨屏操作会错位；
 /// 2. 抓屏依赖 GDI 的桌面 DC，会话被锁定（UAC 安全桌面）时抓到的是黑屏；
-/// 3. JPEG 编码器的质量参数即"压缩率"：数值越低体积越小、画质越差。
-/// 4. 画面没变化时返回 null（与采集失败同义：调用方跳过这一帧），
-///    这样静止桌面不需要反复支付抓屏缩略图之外的编码与发送成本。
+/// 3. 与早期"整帧重编码"相比，静止/局部变化场景下编码与带宽开销显著下降；
+/// 4. 画面和光标都没变化时返回 null，调用方跳过这一帧。
 /// </summary>
 public sealed class RdScreenCapture : IDisposable
 {
-    /// <summary>脏帧检测用的缩略图尺寸：长边 64，足以反映肉眼可见的移动。</summary>
-    private const int ThumbWidth = 64;
-    private const int ThumbHeight = 36;
+    /// <summary>分块边长（缩放后像素）。180p/1080p/4K 下分块数分别为 4×3、8×5、15×9，头部开销很小。</summary>
+    public const int TileSize = 256;
 
-    /// <summary>即使画面完全静止，也按这个间隔强制发一帧，保证新接入的主站能立刻拿到画面。</summary>
+    /// <summary>即使画面完全静止，也按这个间隔强制发一帧关键帧，便于新接入的主站立刻拿到完整画面。</summary>
     private const long ForceKeyFrameMs = 2000;
 
     private readonly object _sync = new();
@@ -51,20 +58,24 @@ public sealed class RdScreenCapture : IDisposable
 
     private Bitmap? _full;
     private Bitmap? _scaled;
-    private Bitmap? _thumb;
+    private Bitmap? _tile;
     private MemoryStream? _jpegBuffer;
 
-    /// <summary>缩略图像素缓冲区，两块轮流用，避免每帧分配。</summary>
-    private byte[]? _thumbCurrent;
-    private byte[]? _thumbPrevious;
+    /// <summary>当前帧与上一帧的像素缓冲（32bppRGB，含 stride 对齐），用于逐分块比对。</summary>
+    private byte[]? _currentPixels;
+    private byte[]? _previousPixels;
+    private int _stride;
 
     private RdQualityPreset? _lastPreset;
     private Rectangle _lastBounds;
     private long _lastSentTicks;
+    private double _lastCursorX = -1;
+    private double _lastCursorY = -1;
+    private bool _hasPrevious;
     private bool _disposed;
 
     /// <summary>
-    /// 抓取一帧画面。返回 null 表示本次没有需要发送的画面（采集失败或画面未变化），
+    /// 抓取一帧画面。返回 null 表示本次没有需要发送的画面（采集失败或画面/光标均未变化），
     /// 调用方应跳过这一帧。
     /// </summary>
     public RdCapturedFrame? Capture(RdQualityPreset preset)
@@ -84,7 +95,7 @@ public sealed class RdScreenCapture : IDisposable
                     return null;
                 }
 
-                // 复用位图：只在分辨率或缩放档位变化时重建，避免每帧分配 6MB 以上的位图。
+                // 复用位图：只在分辨率或缩放档位变化时重建，避免每帧分配数 MB 位图。
                 EnsureBitmap(ref _full, bounds.Width, bounds.Height);
                 using (var graphics = Graphics.FromImage(_full!))
                 {
@@ -109,36 +120,59 @@ public sealed class RdScreenCapture : IDisposable
                     source = _scaled!;
                 }
 
+                ReadPixels(source);
+                var (cursorX, cursorY) = GetNormalizedCursor(bounds);
+                var cursorChanged = cursorX != _lastCursorX || cursorY != _lastCursorY;
                 var now = Environment.TickCount64;
-                var force = now - _lastSentTicks >= ForceKeyFrameMs
-                            || _thumbPrevious is null
-                            || _lastPreset != preset
-                            || _lastBounds != bounds;
+                var keyFrame = !_hasPrevious
+                               || now - _lastSentTicks >= ForceKeyFrameMs
+                               || _lastPreset != preset
+                               || _lastBounds != bounds;
 
-                // 脏帧检测：先缩放成 64×36 的灰度可接受缩略图再逐字节比对。
-                // 这一步只占整帧编码成本的极小一部分，却能跳过绝大多数静止帧。
-                EnsureBitmap(ref _thumb, ThumbWidth, ThumbHeight);
-                using (var graphics = Graphics.FromImage(_thumb!))
+                var cols = (source.Width + TileSize - 1) / TileSize;
+                var rows = (source.Height + TileSize - 1) / TileSize;
+                var dirty = new List<(int Index, byte[] Jpeg)>();
+
+                if (_currentPixels is not null && _previousPixels is not null)
                 {
-                    graphics.InterpolationMode = InterpolationMode.Bilinear;
-                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
-                    graphics.DrawImage(source, new Rectangle(0, 0, ThumbWidth, ThumbHeight));
+                    for (var row = 0; row < rows; row++)
+                    {
+                        var y0 = row * TileSize;
+                        var tileHeight = Math.Min(TileSize, source.Height - y0);
+                        for (var col = 0; col < cols; col++)
+                        {
+                            var x0 = col * TileSize;
+                            var tileWidth = Math.Min(TileSize, source.Width - x0);
+                            if (!keyFrame && !IsTileDirty(x0, y0, tileWidth, tileHeight, source.Width))
+                            {
+                                continue;
+                            }
+
+                            var jpeg = EncodeTile(x0, y0, tileWidth, tileHeight);
+                            dirty.Add((row * cols + col, jpeg));
+                        }
+                    }
                 }
 
-                ReadThumbPixels(_thumb!, ref _thumbCurrent);
-                if (!force && _thumbPrevious is not null && _thumbCurrent!.AsSpan().SequenceEqual(_thumbPrevious))
+                // 画面和光标都没变化且不是强制关键帧：跳过本帧，省掉编码与发送。
+                if (!keyFrame && dirty.Count == 0 && !cursorChanged)
                 {
                     return null;
                 }
 
-                // 交换缓冲区：刚写入的作为"上一帧"，旧缓冲下一轮复用。
-                (_thumbCurrent, _thumbPrevious) = (_thumbPrevious, _thumbCurrent);
+                // 交换像素缓冲：刚采集的作为"上一帧"，旧缓冲下一轮复用。
+                (_currentPixels, _previousPixels) = (_previousPixels, _currentPixels);
+                _hasPrevious = true;
                 _lastPreset = preset;
                 _lastBounds = bounds;
                 _lastSentTicks = now;
+                _lastCursorX = cursorX;
+                _lastCursorY = cursorY;
 
-                var jpeg = EncodeJpeg(source, preset.Quality);
-                return new RdCapturedFrame(jpeg, source.Width, source.Height);
+                var payload = RdScreenFrameCodec.Encode(source.Width, source.Height, TileSize,
+                    cols, rows, keyFrame, cursorX, cursorY, dirty);
+                return new RdCapturedFrame(payload, source.Width, source.Height,
+                    RdScreenFrameCodec.FormatTiled, dirty.Count);
             }
             catch (Exception ex) when (ex is ExternalException or ArgumentException or OutOfMemoryException)
             {
@@ -147,7 +181,7 @@ public sealed class RdScreenCapture : IDisposable
         }
     }
 
-    /// <summary>确保位图存在且尺寸匹配；尺寸变化时重建。</summary>
+    /// <summary>确保位图存在且尺寸匹配；统一使用 32bppRgb，便于 LockBits 逐块像素比对。</summary>
     private static void EnsureBitmap(ref Bitmap? field, int width, int height)
     {
         if (field is not null && field.Width == width && field.Height == height)
@@ -156,28 +190,81 @@ public sealed class RdScreenCapture : IDisposable
         }
 
         field?.Dispose();
-        field = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+        field = new Bitmap(width, height, PixelFormat.Format32bppRgb);
     }
 
-    /// <summary>把缩略图的像素读进复用缓冲区；缓冲区不足时重建。</summary>
-    private static void ReadThumbPixels(Bitmap bitmap, ref byte[]? buffer)
+    /// <summary>把整张缩放后位图的像素读入复用缓冲。</summary>
+    private void ReadPixels(Bitmap bitmap)
     {
         var region = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
-        var data = bitmap.LockBits(region, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var data = bitmap.LockBits(region, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
         try
         {
             var length = data.Stride * data.Height;
-            if (buffer is null || buffer.Length != length)
+            if (_currentPixels is null || _currentPixels.Length != length)
             {
-                buffer = new byte[length];
+                _currentPixels = new byte[length];
+                _previousPixels = new byte[length];
+                _hasPrevious = false;
             }
 
-            Marshal.Copy(data.Scan0, buffer, 0, length);
+            _stride = data.Stride;
+            if (data.Stride == bitmap.Width * 4)
+            {
+                Marshal.Copy(data.Scan0, _currentPixels, 0, length);
+            }
+            else
+            {
+                for (var y = 0; y < bitmap.Height; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), _currentPixels, y * data.Stride,
+                        bitmap.Width * 4);
+                }
+            }
         }
         finally
         {
             bitmap.UnlockBits(data);
         }
+    }
+
+    /// <summary>逐行比对单个分块在当前帧与上一帧之间的像素差异。</summary>
+    private bool IsTileDirty(int x0, int y0, int width, int height, int imageWidth)
+    {
+        var rowBytes = width * 4;
+        for (var y = y0; y < y0 + height; y++)
+        {
+            var offset = y * _stride + x0 * 4;
+            if (!_currentPixels!.AsSpan(offset, rowBytes).SequenceEqual(_previousPixels!.AsSpan(offset, rowBytes)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>从当前帧像素缓冲中裁出一个分块并编码为 JPEG。</summary>
+    private byte[] EncodeTile(int x0, int y0, int width, int height)
+    {
+        EnsureBitmap(ref _tile, width, height);
+        var rect = new Rectangle(0, 0, width, height);
+        var data = _tile!.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+        try
+        {
+            var rowBytes = width * 4;
+            for (var row = 0; row < height; row++)
+            {
+                var srcOffset = (y0 + row) * _stride + x0 * 4;
+                Marshal.Copy(_currentPixels!, srcOffset, IntPtr.Add(data.Scan0, row * data.Stride), rowBytes);
+            }
+        }
+        finally
+        {
+            _tile.UnlockBits(data);
+        }
+
+        return EncodeJpeg(_tile, _lastPreset!.Quality);
     }
 
     /// <summary>把位图编码为 JPEG；quality 为 0-100 的压缩率（越小体积越小）。</summary>
@@ -215,6 +302,48 @@ public sealed class RdScreenCapture : IDisposable
 
         return null;
     }
+
+    /// <summary>读取远端光标的屏幕位置并归一化为 0..1；光标不可见或超出桌面时返回 (-1, -1)。</summary>
+    private static (double X, double Y) GetNormalizedCursor(Rectangle bounds)
+    {
+        var info = new CursorInfo { cbSize = Marshal.SizeOf<CursorInfo>() };
+        if (!GetCursorInfo(ref info) || (info.flags & CursorShowing) == 0)
+        {
+            return (-1, -1);
+        }
+
+        var x = info.ptScreenPos.X;
+        var y = info.ptScreenPos.Y;
+        if (x < bounds.Left || x >= bounds.Right || y < bounds.Top || y >= bounds.Bottom)
+        {
+            return (-1, -1);
+        }
+
+        return ((x - bounds.Left) / (double)bounds.Width, (y - bounds.Top) / (double)bounds.Height);
+    }
+
+    private const int CursorShowing = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorInfo
+    {
+        public int cbSize;
+        public int flags;
+        public int x;
+        public int y;
+        public IntPtr hCursor;
+        public Point ptScreenPos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetCursorInfo(ref CursorInfo pci);
 
     /// <summary>
     /// 整个虚拟桌面（所有显示器）的边界。
@@ -256,11 +385,11 @@ public sealed class RdScreenCapture : IDisposable
             _disposed = true;
             _full?.Dispose();
             _scaled?.Dispose();
-            _thumb?.Dispose();
+            _tile?.Dispose();
             _jpegBuffer?.Dispose();
             _full = null;
             _scaled = null;
-            _thumb = null;
+            _tile = null;
             _jpegBuffer = null;
         }
     }

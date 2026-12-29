@@ -339,6 +339,11 @@ public sealed class MasterServer : IAsyncDisposable
         await CloseRemoteDesktopAsync(session, cancellationToken).ConfigureAwait(false);
 
         ushort sessionId;
+        var nonce = RdSessionCrypto.NewNonce();
+        var key = RdSessionCrypto.DeriveKey(_accessKey, nonce);
+        IPAddress? expectedAddress = IPAddress.TryParse(session.RemoteAddress, out var parsed)
+            ? parsed
+            : null;
         lock (_sync)
         {
             sessionId = _nextRdSessionId++;
@@ -349,6 +354,7 @@ public sealed class MasterServer : IAsyncDisposable
 
             _rdSessions[sessionId] = session;
             _rdBySlave[session.Id] = sessionId;
+            _rdReceiver?.RegisterSession(sessionId, key, nonce, expectedAddress);
         }
 
         try
@@ -362,7 +368,8 @@ public sealed class MasterServer : IAsyncDisposable
                 // 画面通道端口：主站监听、从站推流。
                 RemoteDesktopPort = RemoteDesktopPort,
                 Quality = qualityIndex,
-                RdSessionId = sessionId
+                RdSessionId = sessionId,
+                RdSessionNonce = Convert.ToBase64String(nonce)
             }, default, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -371,6 +378,7 @@ public sealed class MasterServer : IAsyncDisposable
             {
                 _rdSessions.Remove(sessionId);
                 _rdBySlave.Remove(session.Id);
+                _rdReceiver?.UnregisterSession(sessionId);
             }
 
             _log.Warn($"开启 {session.DisplayName} 的远程桌面失败：{ex.Message}");
@@ -380,6 +388,35 @@ public sealed class MasterServer : IAsyncDisposable
         RemoteDesktopSessionChanged?.Invoke(sessionId, session, true);
         _log.Success($"已开启 {session.DisplayName} 的远程桌面（会话 {sessionId}，UDP {RemoteDesktopPort}）。");
         return sessionId;
+    }
+
+    /// <summary>
+    /// 连接断开或重复会话顶替时，同步清理主站侧的画面认证密钥与剪贴板服务。
+    /// 否则已注销的 TCP 会话仍可能留下可被重放的 UDP 会话密钥。
+    /// </summary>
+    private void CleanupRdSession(SlaveConnection session)
+    {
+        RdClipboardSyncService? clipboardService = null;
+        lock (_sync)
+        {
+            if (!_rdBySlave.Remove(session.Id, out var sessionId))
+            {
+                return;
+            }
+
+            _rdSessions.Remove(sessionId);
+            _rdReceiver?.UnregisterSession(sessionId);
+            _rdClipboardServices.Remove(sessionId, out clipboardService);
+        }
+
+        try
+        {
+            clipboardService?.Dispose();
+        }
+        catch
+        {
+            // 忽略。
+        }
     }
 
     /// <summary>关闭指定从站的远程桌面会话（若已开启）。</summary>
@@ -396,6 +433,7 @@ public sealed class MasterServer : IAsyncDisposable
 
             _rdBySlave.Remove(session.Id);
             _rdSessions.Remove(sessionId);
+            _rdReceiver?.UnregisterSession(sessionId);
 
             // 会话结束，剪贴板同步一并停止，避免服务继续轮询本机剪贴板。
             if (_rdClipboardServices.Remove(sessionId, out clipboardService))
@@ -799,6 +837,7 @@ public sealed class MasterServer : IAsyncDisposable
             if (duplicate is not null)
             {
                 duplicate.MarkOffline();
+                CleanupRdSession(duplicate);
                 duplicate.Abort();
                 SessionRemoved?.Invoke(duplicate);
             }
@@ -924,6 +963,7 @@ public sealed class MasterServer : IAsyncDisposable
             else
             {
                 connection.MarkOffline();
+                CleanupRdSession(connection);
                 lock (_sync)
                 {
                     _sessions.Remove(connection);
@@ -1117,6 +1157,11 @@ public sealed class MasterServer : IAsyncDisposable
         List<RdClipboardSyncService> clipboardServices;
         lock (_sync)
         {
+            foreach (var sessionId in _rdSessions.Keys)
+            {
+                _rdReceiver?.UnregisterSession(sessionId);
+            }
+
             _rdSessions.Clear();
             _rdBySlave.Clear();
             clipboardServices = _rdClipboardServices.Values.ToList();

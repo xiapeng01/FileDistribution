@@ -75,30 +75,33 @@ public sealed record RdQualityPreset(string Name, int Quality, double Scale, int
 }
 
 /// <summary>
-/// 远程桌面 UDP 帧格式：
+/// 远程桌面 UDP 帧格式（v2，AES-GCM 认证加密）：
 /// <code>
 /// 偏移  长度  含义
 ///  0     1   消息类型（RdMessageTypes）
-///  1     2   会话标识（ushort，主站分配，用于把画面帧关联到具体从站会话）
+///  1     2   会话标识（ushort，主站分配）
 ///  3     2   帧号（ushort，递增；接收端据此丢弃过期的画面）
 ///  5     2   总分片数（ushort，1 表示未分片）
 ///  7     2   分片序号（ushort，从 0 开始）
-///  9     2   本片负载长度（ushort）
+///  9     2   密文负载长度（ushort）
 /// 11     1   保留
 /// 12     2   画面宽度（像素，缩放后的实际尺寸）
 /// 14     2   画面高度（像素，缩放后的实际尺寸）
-/// 16     n   负载（JPEG 数据）
+/// 16     8   会话 nonce 前 8 字节（由主站经 rdOpen 下发）
+/// 24     n   AES-GCM 密文（与明文等长）
+/// 24+n  16  AES-GCM 认证标签
 /// </code>
+/// 帧头作为 GCM 的 AAD；每包 IV 由 (nonce, frameNo, fragmentIndex) 唯一确定。
 /// 单个数据报的总长度不得超过 65507 字节（IPv4 协议上限），因此超长画面帧必须分片。
 /// </summary>
 public static class RdFrame
 {
     /// <summary>帧头长度（字节）。</summary>
-    public const int HeaderSize = 16;
+    public const int HeaderSize = 24;
 
     /// <summary>
-    /// 单个数据报允许的最大负载。取 60000 是为 UDP 协议上限 65507 留出余量
-    /// （IP 头 20 + UDP 头 8 + 帧头 16 = 44 字节开销）。
+    /// 单个数据报允许的最大明文负载。加上 24 字节帧头与 16 字节 GCM 标签后
+    /// 总长 60040，仍低于 UDP 单包上限 65507。
     /// </summary>
     public const int MaxPayloadPerPacket = 60000;
 
@@ -108,16 +111,11 @@ public static class RdFrame
     /// </summary>
     public const int MinReceiveBufferSize = 2 * 1024 * 1024;
 
-    /// <summary>把一帧画面编码为一个或多个数据报。</summary>
+    /// <summary>把明文负载加密并编码为一个或多个数据报。</summary>
     public static List<byte[]> Encode(ushort sessionId, ushort frameNo, byte[] payload,
-        int width = 0, int height = 0)
+        int width, int height, byte[] nonce, byte[] key, byte format = RdScreenFrameCodec.FormatLegacyJpeg)
     {
-        if (payload.Length == 0)
-        {
-            return [BuildPacket(RdMessageTypes.ScreenFrame, sessionId, frameNo, 1, 0, [], width, height)];
-        }
-
-        var total = (payload.Length + MaxPayloadPerPacket - 1) / MaxPayloadPerPacket;
+        var total = Math.Max(1, (payload.Length + MaxPayloadPerPacket - 1) / MaxPayloadPerPacket);
         if (total > ushort.MaxValue)
         {
             throw new ArgumentOutOfRangeException(nameof(payload), "画面过大，分片数超出范围。");
@@ -128,36 +126,46 @@ public static class RdFrame
         {
             var offset = i * MaxPayloadPerPacket;
             var length = Math.Min(MaxPayloadPerPacket, payload.Length - offset);
-            var slice = new byte[length];
-            Buffer.BlockCopy(payload, offset, slice, 0, length);
-            packets.Add(BuildPacket(RdMessageTypes.ScreenFrame, sessionId, frameNo, (ushort)total, (ushort)i, slice,
-                width, height));
+            var slice = length == 0
+                ? []
+                : payload.AsSpan(offset, length).ToArray();
+            var packetFormat = format == RdScreenFrameCodec.FormatTiled
+                ? RdScreenFrameCodec.FormatTiled
+                : RdScreenFrameCodec.FormatLegacyJpeg;
+            var header = BuildHeader(RdMessageTypes.ScreenFrame, sessionId, frameNo, (ushort)total,
+                (ushort)i, length, width, height, nonce, packetFormat);
+            var encrypted = RdSessionCrypto.Encrypt(slice, header, key, nonce, frameNo, (ushort)i);
+            var packet = new byte[header.Length + encrypted.Length];
+            Buffer.BlockCopy(header, 0, packet, 0, header.Length);
+            Buffer.BlockCopy(encrypted, 0, packet, header.Length, encrypted.Length);
+            packets.Add(packet);
         }
 
         return packets;
     }
 
-    private static byte[] BuildPacket(byte type, ushort sessionId, ushort frameNo, ushort totalFragments,
-        ushort fragmentIndex, byte[] payload, int width, int height)
+    private static byte[] BuildHeader(byte type, ushort sessionId, ushort frameNo, ushort totalFragments,
+        ushort fragmentIndex, int payloadLength, int width, int height, byte[] nonce, byte format)
     {
-        var packet = new byte[HeaderSize + payload.Length];
-        packet[0] = type;
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(1, 2), sessionId);
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(3, 2), frameNo);
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(5, 2), totalFragments);
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(7, 2), fragmentIndex);
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(9, 2), (ushort)payload.Length);
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(12, 2), (ushort)Math.Clamp(width, 0, ushort.MaxValue));
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(14, 2), (ushort)Math.Clamp(height, 0, ushort.MaxValue));
-        payload.CopyTo(packet, HeaderSize);
-        return packet;
+        var header = new byte[HeaderSize];
+        header[0] = type;
+        header[11] = format;
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(1, 2), sessionId);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(3, 2), frameNo);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(5, 2), totalFragments);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(7, 2), fragmentIndex);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(9, 2), (ushort)payloadLength);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(12, 2), (ushort)Math.Clamp(width, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(14, 2), (ushort)Math.Clamp(height, 0, ushort.MaxValue));
+        Buffer.BlockCopy(nonce, 0, header, 16, Math.Min(RdSessionCrypto.NonceSize, 8));
+        return header;
     }
 
     /// <summary>解析数据报；格式非法时返回 false。</summary>
     public static bool TryParse(ReadOnlySpan<byte> packet, out RdFrameHeader header)
     {
         header = default;
-        if (packet.Length < HeaderSize)
+        if (packet.Length < HeaderSize + RdSessionCrypto.TagSize)
         {
             return false;
         }
@@ -181,13 +189,28 @@ public static class RdFrame
             return false;
         }
 
-        if (packet.Length < HeaderSize + length)
+        if (packet.Length != HeaderSize + length + RdSessionCrypto.TagSize)
         {
             return false;
         }
 
-        header = new RdFrameHeader(type, sessionId, frameNo, total, index, length, width, height);
+        var nonce = packet[16..24].ToArray();
+        header = new RdFrameHeader(type, sessionId, frameNo, total, index, length, width, height, nonce);
         return true;
+    }
+
+    /// <summary>校验并解密一个分片；认证失败返回 false。</summary>
+    public static bool TryDecrypt(ReadOnlySpan<byte> packet, RdFrameHeader header,
+        byte[] key, byte[] expectedNonce, out byte[] plaintext)
+    {
+        plaintext = [];
+        if (!header.Nonce.AsSpan().SequenceEqual(expectedNonce))
+        {
+            return false;
+        }
+
+        return RdSessionCrypto.TryDecrypt(packet[HeaderSize..], packet[..HeaderSize],
+            key, expectedNonce, header.FrameNo, header.FragmentIndex, out plaintext);
     }
 }
 
@@ -200,4 +223,5 @@ public readonly record struct RdFrameHeader(
     ushort FragmentIndex,
     int PayloadLength,
     int Width,
-    int Height);
+    int Height,
+    byte[] Nonce);
