@@ -40,6 +40,56 @@
         </Setter>
     </Style>
 
+    <!-- 可折叠卡片内容：整条标题栏可点击，右侧箭头指示展开/收起状态 -->
+    <Style x:Key="CollapsibleCard" TargetType="Expander">
+        <Setter Property="IsExpanded" Value="True" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Expander">
+                    <StackPanel>
+                        <ToggleButton x:Name="HeaderButton"
+                                      IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
+                                      Cursor="Hand" Focusable="False" HorizontalContentAlignment="Stretch">
+                            <ToggleButton.Template>
+                                <ControlTemplate TargetType="ToggleButton">
+                                    <DockPanel x:Name="HeaderRoot" Background="Transparent" Margin="-4,-2">
+                                        <TextBlock x:Name="ChevronExpanded" DockPanel.Dock="Right" Text="▾"
+                                                   FontSize="12" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"
+                                                   Margin="10,0,4,0" Visibility="Collapsed" />
+                                        <TextBlock x:Name="ChevronCollapsed" DockPanel.Dock="Right" Text="›"
+                                                   FontSize="16" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"
+                                                   Margin="10,0,4,0" />
+                                        <ContentPresenter ContentSource="Header" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="HeaderRoot" Property="Background"
+                                                    Value="{StaticResource SoftBackground}" />
+                                        </Trigger>
+                                        <DataTrigger Binding="{Binding IsChecked, RelativeSource={RelativeSource TemplatedParent}}"
+                                                     Value="True">
+                                            <Setter TargetName="ChevronExpanded" Property="Visibility" Value="Visible" />
+                                            <Setter TargetName="ChevronCollapsed" Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </ToggleButton.Template>
+                        </ToggleButton>
+                        <ContentPresenter x:Name="ContentSite" Margin="0,12,0,0" Visibility="Collapsed" />
+                    </StackPanel>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsExpanded" Value="True">
+                            <Setter TargetName="ContentSite" Property="Visibility" Value="Visible" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- 圆角勾选框：与整体卡片/按钮风格一致（替代系统默认灰色样式） -->
     <Style x:Key="ThemeCheckBox" TargetType="CheckBox">
         <Setter Property="Cursor" Value="Hand" />

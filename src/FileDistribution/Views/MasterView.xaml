@@ -30,10 +30,13 @@
                 </Grid>
             </Border>
 
-            <!-- 分发配置 -->
+            <!-- 分发配置（可折叠） -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,12">
-                <StackPanel>
-                    <TextBlock Text="分发配置" Style="{StaticResource SectionTitle}" />
+                <Expander Style="{StaticResource CollapsibleCard}">
+                    <Expander.Header>
+                        <TextBlock Text="分发配置" Style="{StaticResource SectionTitle}" />
+                    </Expander.Header>
+                    <StackPanel>
                     <TextBlock Text="主站会把这个目录完整打包为 zip，并推送给每一个已连接的从站。"
                                Style="{StaticResource Caption}" Margin="0,4,0,12" />
 
@@ -151,13 +154,17 @@
 
                     <TextBlock Text="{Binding PackageInfo}" Style="{StaticResource Caption}" Margin="0,10,0,0"
                                TextWrapping="Wrap" />
-                </StackPanel>
+                    </StackPanel>
+                </Expander>
             </Border>
 
-            <!-- 单文件传送：不执行打包分发的前置/后置操作 -->
+            <!-- 单文件传送：不执行打包分发的前置/后置操作（可折叠） -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,12">
-                <StackPanel>
-                    <TextBlock Text="传送单文件" Style="{StaticResource SectionTitle}" />
+                <Expander Style="{StaticResource CollapsibleCard}">
+                    <Expander.Header>
+                        <TextBlock Text="传送单文件" Style="{StaticResource SectionTitle}" />
+                    </Expander.Header>
+                    <StackPanel>
                     <TextBlock Text="只传输选中的文件本身：不打包、不清空目录、不执行任何前置/后置脚本。目标目录留空时使用从站的接收目录。"
                                Style="{StaticResource Caption}" Margin="0,4,0,12" TextWrapping="Wrap" />
 
@@ -187,13 +194,17 @@
                         <Button Content="传送单文件" Style="{StaticResource PrimaryButton}"
                                 Command="{Binding SendSingleFileCommand}" />
                     </StackPanel>
-                </StackPanel>
+                    </StackPanel>
+                </Expander>
             </Border>
 
-            <!-- 快速执行 CMD 脚本：多行脚本 → 指定从站/全部从站 → 等待并回显结果 -->
+            <!-- 快速执行 CMD 脚本：多行脚本 → 指定从站/全部从站 → 等待并回显结果（可折叠） -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,12">
-                <StackPanel>
-                    <TextBlock Text="快速执行 CMD 脚本" Style="{StaticResource SectionTitle}" />
+                <Expander Style="{StaticResource CollapsibleCard}">
+                    <Expander.Header>
+                        <TextBlock Text="快速执行 CMD 脚本" Style="{StaticResource SectionTitle}" />
+                    </Expander.Header>
+                    <StackPanel>
                     <TextBlock Text="把一段 CMD 脚本下发给指定从站或所有已连接从站执行，等待执行完成并回显标准输出、错误输出与退出码。脚本以从站进程的身份运行：从站以管理员权限运行时，脚本同样拥有管理员权限。"
                                Style="{StaticResource Caption}" Margin="0,4,0,12" TextWrapping="Wrap" />
 
@@ -271,68 +282,22 @@
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
-                </StackPanel>
+                    </StackPanel>
+                </Expander>
             </Border>
 
             <!-- CMD 脚本下发（可折叠） -->
             <Border Style="{StaticResource Card}" Margin="0,0,0,12">
-                <Expander IsExpanded="False">
+                <Expander Style="{StaticResource CollapsibleCard}" IsExpanded="False">
                     <Expander.Header>
                         <DockPanel>
                             <TextBlock DockPanel.Dock="Right" Text="{Binding ScriptCountText}"
                                        Style="{StaticResource Caption}" VerticalAlignment="Center" />
                             <TextBlock Text="CMD 脚本下发" Style="{StaticResource SectionTitle}"
                                        VerticalAlignment="Center" />
-                            <TextBlock Text="›" FontSize="15" FontWeight="SemiBold"
-                                       Foreground="{StaticResource TextMuted}" Margin="10,0,0,0"
-                                       VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
-                                <TextBlock.RenderTransform>
-                                    <RotateTransform Angle="0" />
-                                </TextBlock.RenderTransform>
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock">
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding IsExpanded, RelativeSource={RelativeSource AncestorType=Expander}}" Value="True">
-                                                <DataTrigger.EnterActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetProperty="(TextBlock.RenderTransform).(RotateTransform.Angle)"
-                                                                             To="90" Duration="0:0:0.15" />
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </DataTrigger.EnterActions>
-                                                <DataTrigger.ExitActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetProperty="(TextBlock.RenderTransform).(RotateTransform.Angle)"
-                                                                             To="0" Duration="0:0:0.15" />
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </DataTrigger.ExitActions>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
                         </DockPanel>
                     </Expander.Header>
-                    <StackPanel Margin="0,8,0,0" Opacity="0">
-                        <StackPanel.Style>
-                            <Style TargetType="StackPanel">
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsExpanded, RelativeSource={RelativeSource AncestorType=Expander}}" Value="True">
-                                        <DataTrigger.EnterActions>
-                                            <BeginStoryboard>
-                                                <Storyboard>
-                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                                     To="1" Duration="0:0:0.2" />
-                                                </Storyboard>
-                                            </BeginStoryboard>
-                                        </DataTrigger.EnterActions>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </StackPanel.Style>
+                    <StackPanel>
                         <TextBlock Text="把一段 CMD 脚本下发给目标从站执行（每条脚本可含多行）；「发送」等待执行结果，「批量发送全部」一发即忘地按顺序逐条发出，每条发出后等待该条的间隔再发下一条，执行结果在日志面板中回报。脚本以从站进程的身份运行，从站以管理员权限运行时脚本同样拥有管理员权限。"
                                    Style="{StaticResource Caption}" Margin="0,0,0,12" TextWrapping="Wrap" />
 
