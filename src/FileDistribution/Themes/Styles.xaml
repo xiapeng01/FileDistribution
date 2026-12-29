@@ -42,7 +42,7 @@
 
     <!-- 可折叠卡片内容：整条标题栏可点击，右侧箭头指示展开/收起状态 -->
     <Style x:Key="CollapsibleCard" TargetType="Expander">
-        <Setter Property="IsExpanded" Value="True" />
+        <Setter Property="IsExpanded" Value="False" />
         <Setter Property="HorizontalAlignment" Value="Stretch" />
         <Setter Property="Template">
             <Setter.Value>
