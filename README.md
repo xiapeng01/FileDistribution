@@ -70,6 +70,16 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 
 > 同一台机器上联调时，先启动主站，再修改配置文件切换为从站后启动第二个实例即可（配置见下文）。
 
+## 主站主动连接从站
+
+除从站自动发现/手动连接主站外，主站也可**主动连接从站**，适合从站位于无固定公网地址、无法主动连到主站，或主站关闭了 UDP 发现的场景。
+
+- **从站（GUI）**：「设置 → 从站监听端口」（默认 `5180`，填 `0` 禁用）。从站角色启动后监听该 TCP 端口，等待主站连入；同一时刻只保留一个会话（已有连接时拒绝新的入站连接，避免主动/被动连接互相抢占）。
+- **从站（控制台版）**：加 `--listen-port 5180`（默认 `0` 禁用，`0` 或 `1024-65535`），启用后监听等待主站主动连入，期间暂停自身扫描/连接，断开后自动恢复；`reg` 注册计划任务时会一并带上该参数。
+- **主站**：「在线从站」卡片右上角「主动连接从站」，输入 `从站IP` 或 `从站IP:端口`（省略端口时用默认 `5180`）。握手成功后该从站立即出现在下方「在线从站」列表，**断开连接后自动从列表剔除**。
+- **功能完全一致**：主站只改变 TCP 连接的发起方，握手仍由从站发 `Hello`、主站回 `HelloAck`，之后直接走与被动连接完全相同的 `MasterServer.HandleChannelAsync` 与 `SlaveAgent` 消息接收循环。因此主动连接上的从站与被动连接上的从站具备完全一致的全部功能（打包分发、单文件、脚本、远程桌面、双向文件传输、改名、指定目录、从站升级、剔除等）。
+- **防火墙**：主站需放行出站到从站监听端口；从站需放行入站 TCP `5180`（或自定义的「从站监听端口」）。访问密钥校验同样生效。
+
 ## 主站自动升级（仅主站模式）
 
 主站程序支持从 GitHub Releases 自动检查并升级自身；**从站不使用该功能**，从站只接受主站下发的升级包（`deployBegin{Upgrade=true}` → 从站 `RunUpgradeAsync` 自替换重启 → `--resume-upgrade` 重连），两种升级链路完全隔离。
@@ -91,12 +101,14 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
 | 主站接收从站连接、分发数据 | TCP | 5177 |
 | 主站 QUIC 备用通道（TCP 连不上时从站自动改走） | UDP (QUIC) | 5177 |
 | 从站扫描 / 主站应答 | UDP 广播 + 网段单播 | 5178 |
+| 从站监听端口（主站主动连接从站，填 0 禁用） | TCP | 5180 |
 
 首次运行如出现 Windows 防火墙提示，请勾选专用网络并允许访问。也可以管理员身份执行：
 
 ```powershell
 netsh advfirewall firewall add rule name="FileDistribution TCP" dir=in action=allow protocol=TCP localport=5177
 netsh advfirewall firewall add rule name="FileDistribution UDP" dir=in action=allow protocol=UDP localport=5178
+netsh advfirewall firewall add rule name="FileDistribution 从站监听" dir=in action=allow protocol=TCP localport=5180
 ```
 
 > **注意：主站和从站都要放行。** 发现流程是从站向外发 UDP 广播（出站默认允许），主站收到后把应答**单播**回从站的随机源端口：
@@ -107,6 +119,8 @@ netsh advfirewall firewall add rule name="FileDistribution UDP" dir=in action=al
 > ```powershell
 > netsh advfirewall firewall add rule name="FileDistribution 主程序" dir=in action=allow program="C:\发布目录\FileDistribution.exe" enable=yes
 > ```
+>
+> - **使用主站主动连接从站时**：从站还需放行入站 TCP `5180`（或设置页自定义的「从站监听端口」），主站只需允许出站到该端口；出站默认允许，无需额外规则。
 
 端口可在设置页修改（需保证局域网内各机器配置的发现端口一致，且主站保持「启用发现」开启）。仍发现不了时依次检查：两台机器的网络配置文件（"公用网络"下规则可能未生效，建议改"专用"）、主站是否关闭了「启用发现」、是否处于不同子网/VLAN 或路由器开启了 AP 隔离（广播不跨网段，此时用从站「手动添加主站」主动直连）。
 
@@ -126,6 +140,7 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
   - `dir <路径>`：连接前使用的本地工作目录（接收目录）。目录不存在会自动创建；路径非法或不可用时回退为"由主站指定"。每次连接主站后，若主站配置了默认目录则以主站目录覆盖它。
   - `host <地址>`：主站地址（`IP` 或域名，可写成 `IP:端口`）。
   - `port <端口>`：主站 TCP 端口，默认 5177。
+  - `listen-port <端口>`：从站监听端口（`0` 禁用，默认 `0`；或 `1024-65535`），启用后主站可按此端口主动连入，详见「主站主动连接从站」。
   - 只给 `host` 而不给 `dir` 也可以，此时接收目录由主站指定。
   - **指定的主机或端口连不上时自动回退**：打印不可达提示后转入扫描流程，连接第一个扫描到的主站，不再重试该地址。
 - **拖放与具名参数可以并存**：无参数名的位置参数（已存在的文件或文件夹）一律视为待上传项（把文件拖到 exe 上启动，连接主站后自动上传）；也可用 `upload <路径>`（同样支持 `--upload`、`-upload`、`/upload`、`--upload=<路径>`）显式指定上传项（可重复使用）。
@@ -134,7 +149,7 @@ dotnet run --project .\src\FileDistribution.SlaveConsole\FileDistribution.SlaveC
   - **当前进程是普通权限**：注册为**当前用户、登录时运行**（`/SC ONLOGON /RL LIMITED /IT`）。
   - 任务名固定为 `FileDistribution SlaveConsole AutoStart`（与 GUI 从站的任务名不同），重复注册会覆盖旧任务。需要管理员 SYSTEM 方式时，可加 `admin reg`（或 `-admin /reg` 等）提权后再注册（提权后当前进程即为管理员）。
   - 注册由 `schtasks.exe` 完成，需要系统允许运行该命令；失败时打印原因并以退出码 1 结束。
-- **查看帮助**：`--help`、`-help`、`/help`、`help`、`-h`、`/h`、`-?`、`/?`、`--?`（大小写不敏感；裸 `h`、`?` 不是帮助参数）会打印支持的全部参数、说明和 7 条用法示例，然后立即以退出码 0 结束；不会触发 UAC 提权、不注册计划任务、不连接主站，可与其它参数同时给出（只要出现任一帮助参数就优先显示帮助）。不带参数时另有一行简短用法提示，末尾也会指向 `--help`。
+- **查看帮助**：`--help`、`-help`、`/help`、`help`、`-h`、`/h`、`-?`、`/?`、`--?`（大小写不敏感；裸 `h`、`?` 不是帮助参数）会打印支持的全部参数、说明和 8 条用法示例，然后立即以退出码 0 结束；不会触发 UAC 提权、不注册计划任务、不连接主站，可与其它参数同时给出（只要出现任一帮助参数就优先显示帮助）。不带参数时另有一行简短用法提示，末尾也会指向 `--help`。
 - **临时文件目录**：GUI 与控制台客户端的所有临时文件（收包压缩包、待执行脚本 .bat 等）统一放在**可执行文件所在目录的 `tmp` 子目录**下，用完即删，启动时自动清理超过 24 小时的残留。
 - **`admin`（管理员权限）**：`FileDistribution.SlaveConsole --admin`（或 `-admin`、`/admin`）启动时请求 UAC 提权并以管理员身份重新拉起自身（已是管理员则直接继续）。脚本由从站进程派生 `cmd.exe` 执行并**继承从站令牌**，因此提权后主站下发的 CMD 脚本即拥有管理员权限；主站结果首行的 `[执行身份]` 会标明本次执行身份。
 - **`--auto`（已废弃，保留兼容）**：旧版本的静默模式参数。现在默认就是无人值守模式，带 `--auto` 启动只会打印一条提示，行为不变。

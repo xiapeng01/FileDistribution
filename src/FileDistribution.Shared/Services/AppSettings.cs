@@ -23,11 +23,15 @@ public sealed class AppSettings : ObservableObject
     /// <summary>远程桌面端口自动协商的起始端口（依次向上扫描）。</summary>
     public const int RemoteDesktopPortScanStart = 5179;
 
+    /// <summary>从站主动连接监听的默认端口：避开主站 TCP（5177）、发现（5178）、远程桌面（5179 起）。</summary>
+    public const int DefaultSlaveListenPort = 5180;
+
     private RunRole _role = RunRole.Slave;
     private int _tcpPort = 5177;
     private string _advertisedHost = string.Empty;
     private bool _enableDiscovery = true;
     private int _discoveryPort = 5178;
+    private int _slaveListenPort = DefaultSlaveListenPort;
     private int _remoteDesktopPort = RemoteDesktopPortAuto;
     private string _accessKey = string.Empty;
     private string _sourceDirectory = string.Empty;
@@ -84,6 +88,16 @@ public sealed class AppSettings : ObservableObject
     {
         get => _discoveryPort;
         set => SetProperty(ref _discoveryPort, value);
+    }
+
+    /// <summary>
+    /// 从站监听端口：主站可按此端口主动连接从站；0 表示不启用主动连接监听。
+    /// 仅在 Role == Slave 时监听；默认 5180，避免与主站 TCP（5177）、发现（5178）、远程桌面（5179 起）冲突。
+    /// </summary>
+    public int SlaveListenPort
+    {
+        get => _slaveListenPort;
+        set => SetProperty(ref _slaveListenPort, value);
     }
 
     /// <summary>
@@ -257,6 +271,7 @@ public sealed class AppSettings : ObservableObject
         AdvertisedHost = AdvertisedHost,
         EnableDiscovery = EnableDiscovery,
         DiscoveryPort = DiscoveryPort,
+        SlaveListenPort = SlaveListenPort,
         RemoteDesktopPort = RemoteDesktopPort,
         AccessKey = AccessKey,
         SourceDirectory = SourceDirectory,
@@ -288,6 +303,7 @@ public sealed class AppSettings : ObservableObject
         AdvertisedHost = other.AdvertisedHost;
         EnableDiscovery = other.EnableDiscovery;
         DiscoveryPort = other.DiscoveryPort;
+        SlaveListenPort = other.SlaveListenPort;
         RemoteDesktopPort = other.RemoteDesktopPort;
         AccessKey = other.AccessKey;
         SourceDirectory = other.SourceDirectory;

@@ -276,48 +276,7 @@ public sealed class SlaveAgent : IAsyncDisposable
             }
 
             channel = new FrameChannel(stream);
-            await channel.SendAsync(new Envelope
-            {
-                Type = MessageTypes.Hello,
-                ClientId = ClientId,
-                ClientName = _clientName,
-                MachineName = Environment.MachineName,
-                AppVersion = BuildInfo.Version,
-                ClientType = ClientType,
-                AccessKey = _accessKey,
-                // 上报本机名称（设备名）：主站据此显示，并可在主站侧改名。
-                SlaveName = SlaveName
-            }, default, cancellationToken).ConfigureAwait(false);
-
-            using var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            handshake.CancelAfter(TimeSpan.FromSeconds(15));
-
-            var ack = await channel.ReceiveAsync(handshake.Token).ConfigureAwait(false);
-            if (ack is null)
-            {
-                throw new IOException("主站在握手阶段关闭了连接。");
-            }
-
-            var message = ack.Value.Message;
-            if (message.Type != MessageTypes.HelloAck || !message.Accepted)
-            {
-                throw new InvalidOperationException(
-                    string.IsNullOrWhiteSpace(message.Reason) ? "主站拒绝了连接请求。" : message.Reason!);
-            }
-
-            MasterName = string.IsNullOrWhiteSpace(message.MasterName) ? host : message.MasterName!;
-            // 记录主站的远程桌面画面通道端口：>0 时本机可以在被要求开启远程桌面后推流。
-            _masterRdPort = message.RemoteDesktopPort;
-            _masterHost = host;
-            _tcpClient = client;
-            _quicSession = session;
-            _channel = channel;
-            _cts = new CancellationTokenSource();
-            IsConnected = true;
-
-            _loopTask = Task.Run(() => ReceiveLoopAsync(_cts.Token), CancellationToken.None);
-            Connected?.Invoke(this);
-            _ = SendNoticeAsync();
+            await CompleteHandshakeAsync(channel, client, session, host, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -330,6 +289,106 @@ public sealed class SlaveAgent : IAsyncDisposable
             CloseTransport();
             throw;
         }
+    }
+
+    /// <summary>
+    /// 接受主站主动发起的入站 TCP 连接。
+    ///
+    /// 协议方向保持不变（从站仍先发 Hello、主站回 HelloAck），随后复用与主动连接
+    /// 完全相同的握手与消息接收循环，因此主站主动连上的从站与被动连上的从站
+    /// 具备完全一致的功能（分发、脚本、远程桌面、文件传输、升级等）。
+    /// </summary>
+    public async Task AcceptAsync(TcpClient client, string clientName, string targetDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        _clientName = string.IsNullOrWhiteSpace(clientName) ? Environment.MachineName : clientName;
+        TargetDirectory = targetDirectory;
+
+        try
+        {
+            client.NoDelay = true;
+            try
+            {
+                client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            }
+            catch
+            {
+                // 部分平台不支持，忽略。
+            }
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        var remoteIp = client.Client.RemoteEndPoint is IPEndPoint ep
+            ? ep.Address.ToString()
+            : string.Empty;
+        FrameChannel? channel = null;
+        try
+        {
+            channel = new FrameChannel(client.GetStream());
+            await CompleteHandshakeAsync(channel, client, null, remoteIp, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            IsConnected = false;
+            if (channel is not null)
+            {
+                await channel.DisposeAsync().ConfigureAwait(false);
+            }
+
+            CloseTransport();
+            throw;
+        }
+    }
+
+    /// <summary>握手与接收循环启动：主动连接与被动连接共用，保证功能完全一样。</summary>
+    private async Task CompleteHandshakeAsync(FrameChannel channel, TcpClient? client, QuicClientSession? session,
+        string host, CancellationToken cancellationToken)
+    {
+        await channel.SendAsync(new Envelope
+        {
+            Type = MessageTypes.Hello,
+            ClientId = ClientId,
+            ClientName = _clientName,
+            MachineName = Environment.MachineName,
+            AppVersion = BuildInfo.Version,
+            ClientType = ClientType,
+            AccessKey = _accessKey,
+            // 上报本机名称（设备名）：主站据此显示，并可在主站侧改名。
+            SlaveName = SlaveName
+        }, default, cancellationToken).ConfigureAwait(false);
+
+        using var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        handshake.CancelAfter(TimeSpan.FromSeconds(15));
+
+        var ack = await channel.ReceiveAsync(handshake.Token).ConfigureAwait(false);
+        if (ack is null)
+        {
+            throw new IOException("主站在握手阶段关闭了连接。");
+        }
+
+        var message = ack.Value.Message;
+        if (message.Type != MessageTypes.HelloAck || !message.Accepted)
+        {
+            throw new InvalidOperationException(
+                string.IsNullOrWhiteSpace(message.Reason) ? "主站拒绝了连接请求。" : message.Reason!);
+        }
+
+        MasterName = string.IsNullOrWhiteSpace(message.MasterName) ? host : message.MasterName!;
+        // 记录主站的远程桌面画面通道端口：>0 时本机可以在被要求开启远程桌面后推流。
+        _masterRdPort = message.RemoteDesktopPort;
+        _masterHost = host;
+        _tcpClient = client;
+        _quicSession = session;
+        _channel = channel;
+        _cts = new CancellationTokenSource();
+        IsConnected = true;
+
+        _loopTask = Task.Run(() => ReceiveLoopAsync(_cts.Token), CancellationToken.None);
+        Connected?.Invoke(this);
+        _ = SendNoticeAsync();
     }
 
     /// <summary>当前使用的传输通道名称（TCP / QUIC）。</summary>

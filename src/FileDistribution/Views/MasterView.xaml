@@ -425,15 +425,20 @@
                                 Padding="12,5" FontSize="12" Margin="12,0,0,0"
                                 Command="{Binding ForceUpgradeAllCommand}"
                                 ToolTip="忽略版本号，把所有已连接从站更新到主站当前版本（控制台从站使用 Console 目录版本）；从站会自行重启" />
+                        <Button DockPanel.Dock="Right" Content="主动连接从站"
+                                Style="{StaticResource SecondaryButton}"
+                                Padding="12,5" FontSize="12" Margin="0,0,8,0"
+                                Command="{Binding ConnectSlaveCommand}"
+                                ToolTip="输入从站监听地址（IP 或 IP:端口），由主站主动发起连接；连上后加入下方列表，断开即剔除，功能与被动连接从站完全一致" />
                         <TextBlock DockPanel.Dock="Right" Text="{Binding SlaveCountText}"
-                                   Style="{StaticResource Caption}" VerticalAlignment="Center" />
+                                   Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0" />
                         <TextBlock Text="在线从站" Style="{StaticResource SectionTitle}" VerticalAlignment="Center" />
                     </DockPanel>
 
                     <Border Background="{StaticResource SoftBackground}" CornerRadius="6" Padding="14,12"
                             Margin="0,12,0,0"
                             Visibility="{Binding ShowEmptyHint, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="暂无从站连接。请让从站选择“从站”角色，并保证与本机在同一局域网内。"
+                        <TextBlock Text="暂无从站连接。可让从站自动发现并连接本机，或点击右上角「主动连接从站」输入从站监听地址（默认端口 5180）。"
                                    Style="{StaticResource Caption}" TextWrapping="Wrap" />
                     </Border>
 

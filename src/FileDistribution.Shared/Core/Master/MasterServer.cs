@@ -233,6 +233,52 @@ public sealed class MasterServer : IAsyncDisposable
         _rdStatsTask = Task.Run(() => RdStatsLoopAsync(_cts.Token));
     }
 
+    /// <summary>
+    /// 主站主动连接从站的监听端口。
+    ///
+    /// 只负责建立 TCP 连接，之后交给与被动连接完全相同的 <see cref="HandleTcpClientAsync"/>：
+    /// 从站发 Hello、主站回 HelloAck、加入会话表并触发 SessionAdded，断开触发 SessionRemoved。
+    /// 因此主动连接上的从站与被动连接上的从站功能完全一致。
+    /// </summary>
+    public async Task<string> ConnectToSlaveAsync(string host, int port, CancellationToken cancellationToken = default)
+    {
+        var cts = _cts;
+        if (cts is null || cts.IsCancellationRequested)
+        {
+            throw new InvalidOperationException("主站尚未启动，无法主动连接从站。");
+        }
+
+        using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, cancellationToken);
+        connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+
+        var client = new TcpClient();
+        try
+        {
+            await client.ConnectAsync(host, port, connectTimeout.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                client.Close();
+            }
+            catch
+            {
+                // 忽略。
+            }
+
+            throw;
+        }
+
+        // 等待握手完成再返回，调用方才能给出“已连接 / 密钥错误 / 被拒绝”的明确反馈。
+        var handshakeResult = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(() => HandleTcpClientAsync(client, cts.Token, handshakeResult), CancellationToken.None);
+
+        using var waitTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, cancellationToken);
+        waitTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+        return await handshakeResult.Task.WaitAsync(waitTimeout.Token).ConfigureAwait(false);
+    }
+
     /// <summary>启动远程桌面画面通道监听。</summary>
     private void StartRemoteDesktop(int configuredPort)
     {
@@ -625,7 +671,8 @@ public sealed class MasterServer : IAsyncDisposable
         }
     }
 
-    private Task HandleTcpClientAsync(TcpClient client, CancellationToken cancellationToken)
+    private Task HandleTcpClientAsync(TcpClient client, CancellationToken cancellationToken,
+        TaskCompletionSource<string>? handshakeResult = null)
     {
         try
         {
@@ -658,7 +705,7 @@ public sealed class MasterServer : IAsyncDisposable
                     // 忽略。
                 }
             },
-            cancellationToken);
+            cancellationToken, handshakeResult);
     }
 
     /// <summary>QUIC（UDP）入站流与 TCP 走同一条会话处理路径。</summary>
@@ -680,7 +727,7 @@ public sealed class MasterServer : IAsyncDisposable
             cancellationToken);
 
     private async Task HandleChannelAsync(FrameChannel channel, string remote, Action abortTransport,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, TaskCompletionSource<string>? handshakeResult = null)
     {
         SlaveConnection? connection = null;
 
@@ -692,18 +739,21 @@ public sealed class MasterServer : IAsyncDisposable
             var helloFrame = await channel.ReceiveAsync(handshake.Token).ConfigureAwait(false);
             if (helloFrame is null)
             {
+                handshakeResult?.TrySetException(new IOException("从站在握手阶段关闭了连接。"));
                 return;
             }
 
             var hello = helloFrame.Value.Message;
             if (hello.Type != MessageTypes.Hello)
             {
+                const string reason = "握手消息不正确。";
                 await channel.SendAsync(new Envelope
                 {
                     Type = MessageTypes.HelloAck,
                     Accepted = false,
-                    Reason = "握手消息不正确。"
+                    Reason = reason
                 }, default, CancellationToken.None).ConfigureAwait(false);
+                handshakeResult?.TrySetException(new InvalidOperationException(reason));
                 return;
             }
 
@@ -713,12 +763,14 @@ public sealed class MasterServer : IAsyncDisposable
                 !string.Equals(hello.AccessKey, _accessKey, StringComparison.Ordinal))
             {
                 _log.Warn($"拒绝了一个访问密钥不正确的连接（来自 {remote}）。");
+                const string reason = "访问密钥不正确。";
                 await channel.SendAsync(new Envelope
                 {
                     Type = MessageTypes.HelloAck,
                     Accepted = false,
-                    Reason = "访问密钥不正确。"
+                    Reason = reason
                 }, default, CancellationToken.None).ConfigureAwait(false);
+                handshakeResult?.TrySetException(new InvalidOperationException(reason));
                 return;
             }
 
@@ -763,6 +815,7 @@ public sealed class MasterServer : IAsyncDisposable
             }, default, cancellationToken).ConfigureAwait(false);
 
             SessionAdded?.Invoke(connection);
+            handshakeResult?.TrySetResult(connection.DisplayName);
             _log.Success($"从站已连接：{connection.DisplayName}（{connection.RemoteAddress}）");
 
             while (!cancellationToken.IsCancellationRequested)
@@ -843,6 +896,7 @@ public sealed class MasterServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            handshakeResult?.TrySetException(ex);
             if (connection is null)
             {
                 _log.Warn($"拒绝了一个异常连接：{ex.Message}");
@@ -854,6 +908,7 @@ public sealed class MasterServer : IAsyncDisposable
         }
         finally
         {
+            handshakeResult?.TrySetException(new IOException("与从站的握手未完成。"));
             if (connection is null)
             {
                 await channel.DisposeAsync().ConfigureAwait(false);

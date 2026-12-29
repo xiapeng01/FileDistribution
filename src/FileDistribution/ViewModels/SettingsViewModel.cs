@@ -167,6 +167,21 @@ public sealed class SettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>从站监听端口：主站可主动连入；0 表示不启用。</summary>
+    public string SlaveListenPortText
+    {
+        get => _draft.SlaveListenPort.ToString();
+        set
+        {
+            if (int.TryParse(value, out var port))
+            {
+                _draft.SlaveListenPort = port;
+            }
+
+            OnPropertyChanged();
+        }
+    }
+
     /// <summary>访问密钥：主站要求从站出示的密钥；为空表示不校验。</summary>
     public string AccessKeyText
     {
@@ -430,6 +445,7 @@ public sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(AccessKeyText));
         OnPropertyChanged(nameof(RemoteDesktopPortText));
         OnPropertyChanged(nameof(DiscoveryPortText));
+        OnPropertyChanged(nameof(SlaveListenPortText));
         OnPropertyChanged(nameof(ScanIntervalText));
         OnPropertyChanged(nameof(SourceDirectory));
         OnPropertyChanged(nameof(TargetDirectory));
@@ -644,6 +660,17 @@ public sealed class SettingsViewModel : ObservableObject
             _dialogs.ShowError("设置无效", "扫描间隔必须是 2 - 600 秒之间的整数。");
             return false;
         }
+
+        if (!int.TryParse(SlaveListenPortText, out var listenPort) ||
+            (listenPort != 0 && listenPort is < 1024 or > 65535) ||
+            (listenPort != 0 && listenPort == discoveryPort))
+        {
+            _dialogs.ShowError("设置无效",
+                $"从站监听端口须为 0（禁用）或 1024 - 65535 之间的整数，且不能与发现端口 {discoveryPort} 相同。");
+            return false;
+        }
+
+        _draft.SlaveListenPort = listenPort;
 
         if (!string.IsNullOrWhiteSpace(TargetDirectory))
         {

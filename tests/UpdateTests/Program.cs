@@ -5,6 +5,9 @@ using System.Net.Http;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using FileDistribution.Core.Master;
+using FileDistribution.Core.Protocol;
+using FileDistribution.Core.Slave;
 using FileDistribution.Services;
 using FileDistribution.Update;
 
@@ -51,6 +54,7 @@ static class Program
             await Run("update_helper_elevation_startinfo", UpdateHelperElevationStartInfo);
             await Run("update_settings_roundtrip", UpdateSettingsRoundTrip);
             await Run("update_settings_read_write_same_path", UpdateSettingsReadWriteSamePath);
+            await Run("active_slave_connection_chain", ActiveSlaveConnectionChain);
             await Run("update_config_not_overwritten", UpdateConfigNotOverwritten);
             await Run("update_zip_upgrade_chain", UpdateZipUpgradeChain);
             await Run("update_helper_upgrade_chain", UpdateHelperUpgradeChain);
@@ -320,6 +324,79 @@ static class Program
             try { Directory.Delete(root, true); } catch { }
         }
         await Task.CompletedTask;
+    }
+
+    // ---------- 主站主动连接从站：握手、会话链路、断开剔除 ----------
+
+    static async Task ActiveSlaveConnectionChain()
+    {
+        var log = new LogService();
+        var basePort = 59000 + Random.Shared.Next(400);
+        var discoveryPort = basePort + 2;
+        var slavePort = basePort + 1;
+
+        var master = new MasterServer(log) { EnableDiscovery = false, AccessKey = "probe-key" };
+        var listener = new SlaveListener(log);
+        SlaveAgent? acceptedAgent = null;
+        var added = new TaskCompletionSource<SlaveConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var removed = new TaskCompletionSource<SlaveConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slaveConnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slaveDisconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        master.SessionAdded += c => added.TrySetResult(c);
+        master.SessionRemoved += c => removed.TrySetResult(c);
+        listener.ClientAccepted += async tcp =>
+        {
+            var agent = new SlaveAgent(log)
+            {
+                AccessKey = "probe-key",
+                TargetDirectory = Path.GetTempPath()
+            };
+            agent.Connected += _ => slaveConnected.TrySetResult();
+            agent.Disconnected += _ => slaveDisconnected.TrySetResult();
+            acceptedAgent = agent;
+            await agent.AcceptAsync(tcp, "主动连接测试从站", Path.GetTempPath());
+        };
+
+        try
+        {
+            await master.StartAsync(basePort, discoveryPort, AppSettings.RemoteDesktopPortDisabled);
+            listener.Start(slavePort);
+
+            var displayName = await master.ConnectToSlaveAsync("127.0.0.1", slavePort);
+            Assert(!string.IsNullOrEmpty(displayName), "主动连接应返回从站显示名");
+
+            var session = await added.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            await slaveConnected.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            AssertEqual(1, master.SessionCount, "主动连接成功后主站会话数应为 1");
+            Assert(master.GetSessions().Contains(session), "主动连接从站应进入主站会话列表");
+
+            // 复用与被动连接完全一致的消息链路：Ping 不应中断会话。
+            var send = typeof(SlaveConnection).GetMethod("SendAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var pingTask = (Task)send.Invoke(session, new object[]
+            {
+                new Envelope { Type = MessageTypes.Ping, Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() },
+                ReadOnlyMemory<byte>.Empty,
+                CancellationToken.None
+            })!;
+            await pingTask;
+            await Task.Delay(200);
+            AssertEqual(1, master.SessionCount, "心跳后会话仍应在线");
+
+            // 断开：从站断开 -> 主站 SessionRemoved 剔除。
+            acceptedAgent!.Disconnect();
+            var gone = await removed.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            await slaveDisconnected.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            AssertEqual(0, master.SessionCount, "断开后主站会话数应为 0");
+            AssertEqual(session.Id, gone.Id, "剔除的应正是主动连接进来的从站");
+        }
+        finally
+        {
+            await listener.StopAsync();
+            await master.StopAsync();
+            if (acceptedAgent is not null) await acceptedAgent.DisposeAsync();
+        }
     }
 
     // ---------- T7 升级不得覆盖本项目的 settings.json ----------

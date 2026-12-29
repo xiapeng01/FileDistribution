@@ -59,6 +59,8 @@ public sealed class MasterViewModel : ObservableObject
 
         SlaveConnection.ConsoleTargetVersion = DetectConsolePackageVersion();
 
+        ConnectSlaveCommand = new AsyncRelayCommand(ConnectSlaveAsync);
+        ConnectSlaveCommand.ExecutionFailed += (_, ex) => ReportCommandFailure("主动连接从站", ex);
         DistributeCommand = new AsyncRelayCommand(DistributeAsync);
         DeployOneCommand = new AsyncRelayCommand(DeployOneAsync);
         RetryCommand = new AsyncRelayCommand(RetryAsync);
@@ -108,6 +110,9 @@ public sealed class MasterViewModel : ObservableObject
     }
 
     public ObservableCollection<SlaveConnection> Slaves { get; } = new();
+
+    /// <summary>主站主动连接从站的命令；连上后自动加入从站列表，断开即剔除。</summary>
+    public AsyncRelayCommand ConnectSlaveCommand { get; }
 
     public AsyncRelayCommand DistributeCommand { get; }
 
@@ -340,6 +345,78 @@ public sealed class MasterViewModel : ObservableObject
             IsRunning = false;
             StatusMessage = ex.Message;
             _log.Error($"主站启动失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 主站主动连接从站的监听端口。
+    /// 连接与握手成功后 MasterServer 的 SessionAdded 会自动把从站加入 Slaves，
+    /// 断开后 SessionRemoved 会自动剔除；所有功能与被动连接从站完全一样。
+    /// </summary>
+    private async Task ConnectSlaveAsync()
+    {
+        var server = _server;
+        if (server is null || !server.IsRunning)
+        {
+            _dialogs.ShowError("主动连接失败", "主站尚未启动，无法主动连接从站。");
+            return;
+        }
+
+        var input = _dialogs.PromptText("主动连接从站",
+            $"输入从站地址（IP 或主机名，可带端口；省略端口时使用默认 {AppSettings.DefaultSlaveListenPort}）：",
+            string.Empty);
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return;
+        }
+
+        var text = input.Trim();
+        var host = text;
+        var port = AppSettings.DefaultSlaveListenPort;
+
+        if (text.StartsWith('['))
+        {
+            var close = text.IndexOf(']');
+            if (close > 0)
+            {
+                host = text[1..close];
+                var rest = text[(close + 1)..];
+                if (rest.StartsWith(':'))
+                {
+                    if (!int.TryParse(rest[1..], out port) || port is < 1 or > 65535)
+                    {
+                        _dialogs.ShowError("地址无效", "端口必须是 1 - 65535 之间的整数。");
+                        return;
+                    }
+                }
+            }
+        }
+        else
+        {
+            var idx = text.LastIndexOf(':');
+            if (idx > 0 && int.TryParse(text[(idx + 1)..], out var parsedPort))
+            {
+                host = text[..idx];
+                port = parsedPort;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535)
+        {
+            _dialogs.ShowError("地址无效", "请输入有效的从站地址，例如 192.168.1.20 或 192.168.1.20:5180。");
+            return;
+        }
+
+        try
+        {
+            var displayName = await server.ConnectToSlaveAsync(host, port).ConfigureAwait(true);
+            StatusMessage = $"已主动连接从站 {displayName}（{host}:{port}）";
+            _log.Success($"主动连接从站成功：{displayName}（{host}:{port}）");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"主动连接从站 {host}:{port} 失败：{ex.Message}");
+            _dialogs.ShowError("主动连接失败", $"无法连接从站 {host}:{port}：{ex.Message}");
         }
     }
 

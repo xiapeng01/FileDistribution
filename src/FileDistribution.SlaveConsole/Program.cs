@@ -21,7 +21,7 @@ namespace FileDistribution.SlaveConsole;
 /// 带参启动使用具名参数：dir=&lt;目录&gt;、host=&lt;地址&gt;、port=&lt;端口&gt;、reg（注册计划任务）。
 /// 参数名支持 --、-、/ 三种前导符（也可不带），值可用空格或 = 分隔；-- 之后的内容按位置参数处理。
 /// 指定的主机或端口连不上时，回退到扫描并连接第一个扫描到的主站。
-/// 其它参数：access-key &lt;密钥&gt;、upload &lt;路径&gt;、admin（UAC 提权）、resume-upgrade（升级重启内部参数）。
+/// 其它参数：access-key &lt;密钥&gt;、upload &lt;路径&gt;、admin（UAC 提权）、listen-port &lt;端口&gt;（监听主站主动连接）、resume-upgrade（升级重启内部参数）。
 /// 拖到 exe 上启动的文件/文件夹会被识别出来，连上主站后自动上传。
 /// </summary>
 internal static class Program
@@ -45,6 +45,7 @@ internal static class Program
     private const string DirArgument = "dir";
     private const string HostArgument = "host";
     private const string PortArgument = "port";
+    private const string ListenPortArgument = "listen-port";
     private const string RegArgument = "reg";
 
     /// <summary>控制台从站开机自启动计划任务名（与 GUI 的任务名区分）。</summary>
@@ -65,7 +66,7 @@ internal static class Program
     /// <summary>已知参数名（不带前导符）：判断下一个令牌是参数还是值时使用。</summary>
     private static readonly HashSet<string> OptionNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        DirArgument, HostArgument, PortArgument, RegArgument,
+        DirArgument, HostArgument, PortArgument, ListenPortArgument, RegArgument,
         UploadArgument, AccessKeyArgument, AdminArgument, AutoArgument, ResumeArgument,
         HelpArgument, HelpShortArgument, HelpQuestionArgument
     };
@@ -74,8 +75,13 @@ internal static class Program
     private static readonly TimeSpan ReScanDelayAfterKick = TimeSpan.FromSeconds(60);
 
     private static readonly object ConsoleLock = new();
+    private static readonly object SessionLock = new();
     private static TaskCompletionSource<string> _disconnectSignal = CreateSignal();
     private static SlaveAgent? _activeAgent;
+    private static LogService? _log;
+    private static bool _incomingBusy;
+    private static bool _incomingSession;
+    private const string IncomingConnectedReason = "主站主动连接已建立";
     private static bool _resumeUpgrade;
     private static string? _lastDiscoverySummary;
     private static string _accessKey = string.Empty;
@@ -100,6 +106,9 @@ internal static class Program
 
         /// <summary>指定的主机端口；0 表示使用默认端口。</summary>
         public int MasterPort { get; set; }
+
+        /// <summary>从站监听端口（供主站主动连接）；0 表示不启用。</summary>
+        public int ListenPort { get; set; }
 
         /// <summary>拖到 exe 上启动而待上传的文件/文件夹。</summary>
         public List<string> UploadPaths { get; } = new();
@@ -258,6 +267,21 @@ internal static class Program
                 else
                 {
                     Write($"参数 {PortArgument} 的值无效：{portValue}");
+                }
+
+                continue;
+            }
+
+            if (TryNamedValue(args, ref i, arg, ListenPortArgument, out var listenPortValue))
+            {
+                if (int.TryParse(listenPortValue.Trim(), out var parsedListenPort) &&
+                    (parsedListenPort == 0 || parsedListenPort is >= 1024 and <= 65535))
+                {
+                    options.ListenPort = parsedListenPort;
+                }
+                else
+                {
+                    Write($"参数 {ListenPortArgument} 的值无效：{listenPortValue}（须为 0 或 1024 - 65535）");
                 }
 
                 continue;
@@ -496,6 +520,7 @@ internal static class Program
         TempPaths.CleanStale();
 
         var log = new LogService();
+        _log = log;
         log.EntryAdded += entry =>
         {
             lock (ConsoleLock)
@@ -540,9 +565,22 @@ internal static class Program
             }
         }
 
+        await using var listener = StartIncomingListener(options.ListenPort, log);
+
         var reconnectFailures = 0;
         while (true)
         {
+            // 主站主动连入期间暂停自身的扫描/连接流程，避免同一从站抢占出双会话。
+            if (_incomingSession)
+            {
+                var incomingReason = await WaitDisconnectedAsync().ConfigureAwait(false);
+                Write($"主站主动连接已断开：{incomingReason}");
+                await UploadDroppedOnceAsync(options).ConfigureAwait(false);
+                await FinishIncomingSessionAsync().ConfigureAwait(false);
+                lastBeacon = null;
+                continue;
+            }
+
             MasterBeacon? beacon = null;
             if (lastBeacon is not null)
             {
@@ -552,6 +590,12 @@ internal static class Program
 
                 while (true)
                 {
+                    if (_incomingSession)
+                    {
+                        beacon = null;
+                        break;
+                    }
+
                     var ranked = await RankMastersAsync(new[] { lastBeacon }).ConfigureAwait(false);
                     var target = ranked.FirstOrDefault(c => c.CanConnect)?.Beacon ?? lastBeacon;
                     Write($"正在重连 {target.Host}:{target.Port}…");
@@ -590,7 +634,7 @@ internal static class Program
             else
             {
                 var selected = await SelectMasterAsync(log, options).ConfigureAwait(false);
-                if (selected is null)
+                if (selected is null || _incomingSession)
                 {
                     continue;
                 }
@@ -614,19 +658,15 @@ internal static class Program
 
             // 拖放入口：把文件/文件夹拖到 exe 上启动时，路径会作为参数传进来，
             // 连上主站后立即把它们传过去。
-            if (options.UploadPaths.Count > 0 && _activeAgent is { IsConnected: true } agent)
-            {
-                Write($"正在向主站传送拖入的 {options.UploadPaths.Count} 个项目…");
-                var (accepted, message) = await agent
-                    .UploadDroppedFilesAsync(options.UploadPaths, -1, -1)
-                    .ConfigureAwait(false);
-                Write(accepted ? $"拖放上传完成：{message}" : $"拖放上传未完成：{message}");
-
-                // 只传一次：重连时不重复上传同一批文件。
-                options.UploadPaths.Clear();
-            }
+            await UploadDroppedOnceAsync(options).ConfigureAwait(false);
 
             var reason = await WaitDisconnectedAsync().ConfigureAwait(false);
+            if (_incomingSession)
+            {
+                // 主站主动连入打断了本次等待，由循环顶部继续等待主动会话结束。
+                continue;
+            }
+
             Write($"连接已断开：{reason}");
 
             if (_activeAgent is { WasKicked: true })
@@ -659,6 +699,7 @@ internal static class Program
         Console.WriteLine("  dir <路径>    接收目录；未指定时由主站下发，主站也未指定则用程序目录下的 tmp。");
         Console.WriteLine("  host <地址>   主站 IP 或域名（可带 :端口）；连不上时自动改为扫描并连接第一个主站。");
         Console.WriteLine("  port <端口>   主站 TCP 端口，默认 5177。");
+        Console.WriteLine("  listen-port <端口>  从站监听端口（0 禁用，默认 0）；启用后主站可按此端口主动连接本机。");
         Console.WriteLine("  reg           把自身注册为计划任务开机启动后立即退出；管理员权限注册为 SYSTEM 方式，");
         Console.WriteLine("                否则注册为当前用户方式。注册时会带上本次的 dir/host/port 参数。");
         Console.WriteLine("  upload <路径>    指定要上传到主站的文件/文件夹（可重复使用）。");
@@ -690,6 +731,8 @@ internal static class Program
         Console.WriteLine("  host <地址>      主站 IP 或域名，可写成 IP:端口；默认端口 5177。");
         Console.WriteLine("                   连不上时自动回退为扫描并连接第一个可连接主站。");
         Console.WriteLine("  port <端口>      主站 TCP 端口（1-65535），需与 host 一起使用。");
+        Console.WriteLine("  listen-port <端口>  从站监听端口（0 表示禁用，或 1024-65535，默认 0）。启用后主站可主动");
+        Console.WriteLine("                   连接本机，连上后自动暂停主动扫描；断开后恢复扫描。需放行入站 TCP。");
         Console.WriteLine("  reg              把自身注册为计划任务开机启动后立即退出，不启动从站。");
         Console.WriteLine("                   管理员权限：SYSTEM 账户、系统启动时运行（无需登录）；");
         Console.WriteLine("                   普通权限：当前用户、登录时运行。");
@@ -724,6 +767,8 @@ internal static class Program
         Console.WriteLine("     FileDistribution.SlaveConsole.exe D:\\a.txt D:\\report.pdf");
         Console.WriteLine("  7) 主站启用了访问密钥：");
         Console.WriteLine("     FileDistribution.SlaveConsole.exe /access-key mysecret dir D:\\work");
+        Console.WriteLine("  8) 启用从站监听端口，允许主站主动连接：");
+        Console.WriteLine("     FileDistribution.SlaveConsole.exe --listen-port=5180 dir D:\\work");
         Console.WriteLine();
         Console.WriteLine("更多说明见 README.md。");
         Console.WriteLine();
@@ -1247,11 +1292,136 @@ internal static class Program
         Write(summary);
     }
 
-    /// <summary>创建从站代理并连接主站；成功返回 true，失败打印原因返回 false。</summary>
-    private static async Task<bool> TryConnectAsync(MasterBeacon beacon, string clientName, LogService log)
+    /// <summary>按参数启动从站监听端口（0 表示禁用），供主站主动连入。</summary>
+    private static SlaveListener? StartIncomingListener(int listenPort, LogService log)
     {
-        _disconnectSignal = CreateSignal();
+        if (listenPort <= 0)
+        {
+            return null;
+        }
 
+        var listener = new SlaveListener(log);
+        listener.ClientAccepted += HandleIncomingMasterAsync;
+        try
+        {
+            listener.Start(listenPort);
+            Write($"从站监听已启用：TCP {listenPort}，等待主站主动连接…");
+            return listener;
+        }
+        catch (Exception ex)
+        {
+            listener.ClientAccepted -= HandleIncomingMasterAsync;
+            log.Error($"从站监听端口 {listenPort} 启用失败：{ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 处理主站主动发起的入站连接：与扫描/手动连接共用同一个 SlaveAgent 事件与消息循环，
+    /// 保证主动连接上的从站与被动连接上的从站功能完全一致。
+    /// </summary>
+    private static async Task HandleIncomingMasterAsync(TcpClient client)
+    {
+        TaskCompletionSource<string> signal;
+        var previousSignal = _disconnectSignal;
+        lock (SessionLock)
+        {
+            if (_incomingBusy || _incomingSession || _activeAgent is { IsConnected: true })
+            {
+                Write($"拒绝主站主动连接（{client.Client.RemoteEndPoint}）：本机已有活跃会话。");
+                client.Close();
+                return;
+            }
+
+            _incomingBusy = true;
+            _incomingSession = true;
+            signal = _disconnectSignal = CreateSignal();
+        }
+
+        // 唤醒主循环（它可能正在等待旧会话的断开信号），再等待本次主动会话结束。
+        previousSignal.TrySetResult(IncomingConnectedReason);
+
+        var log = _log ?? new LogService();
+        var agent = CreateSlaveAgent(log, signal);
+        try
+        {
+            await agent.AcceptAsync(client, Environment.MachineName, _targetDirectory).ConfigureAwait(false);
+            Write($"已接受主站 {agent.MasterName} 的主动连接（{client.Client.RemoteEndPoint}），等待分发…");
+            Write(string.IsNullOrWhiteSpace(agent.SlaveName)
+                ? "本机名称：尚未被主站命名（可在主站侧指定）"
+                : $"本机名称：{agent.SlaveName}（由主站指定）");
+            await ApplyTargetDirectoryFallbackAsync(agent).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            lock (SessionLock)
+            {
+                if (ReferenceEquals(_activeAgent, agent))
+                {
+                    _activeAgent = null;
+                }
+
+                _incomingSession = false;
+            }
+
+            await agent.DisposeAsync().ConfigureAwait(false);
+            log.Warn($"主站主动连接握手失败：{ex.Message}");
+            signal.TrySetResult($"握手失败：{ex.Message}");
+        }
+        finally
+        {
+            _incomingBusy = false;
+        }
+    }
+
+    /// <summary>主站主动连接结束后清理会话并恢复自动扫描/连接流程。</summary>
+    private static async Task FinishIncomingSessionAsync()
+    {
+        var agent = _activeAgent;
+        if (_activeAgent is { WasKicked: true })
+        {
+            Write($"已被主站移出分发列表，{ReScanDelayAfterKick.TotalSeconds:0} 秒后重新扫描主站…");
+            await Task.Delay(ReScanDelayAfterKick).ConfigureAwait(false);
+        }
+
+        lock (SessionLock)
+        {
+            if (ReferenceEquals(_activeAgent, agent))
+            {
+                _activeAgent = null;
+            }
+
+            _incomingSession = false;
+            _disconnectSignal = CreateSignal();
+        }
+
+        if (agent is not null)
+        {
+            await agent.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>拖入的文件/文件夹只上传一次，主动/被动连接都生效。</summary>
+    private static async Task UploadDroppedOnceAsync(StartupOptions options)
+    {
+        if (options.UploadPaths.Count == 0 || _activeAgent is not { IsConnected: true } agent)
+        {
+            return;
+        }
+
+        Write($"正在向主站传送拖入的 {options.UploadPaths.Count} 个项目…");
+        var (accepted, message) = await agent
+            .UploadDroppedFilesAsync(options.UploadPaths, -1, -1)
+            .ConfigureAwait(false);
+        Write(accepted ? $"拖放上传完成：{message}" : $"拖放上传未完成：{message}");
+
+        // 只传一次：重连时不重复上传同一批文件。
+        options.UploadPaths.Clear();
+    }
+
+    /// <summary>构造从站代理并订阅全部事件；主动连接与被动连接共用。</summary>
+    private static SlaveAgent CreateSlaveAgent(LogService log, TaskCompletionSource<string> signal)
+    {
         var agent = new SlaveAgent(log)
         {
             TargetDirectory = _targetDirectory,
@@ -1285,13 +1455,44 @@ internal static class Program
             });
         };
 
-        // 必须在连接建立前订阅断开事件：ConnectAsync 返回前接收循环就可能断开/被踢，
+        // 必须在连接建立前订阅断开事件：握手返回前接收循环就可能断开/被踢，
         // 否则断开信号丢失导致 WaitDisconnectedAsync 永久挂起。
-        // 局部捕获本次连接的信号实例：连接失败的 agent 迟到的 Disconnected 事件
-        // 只作用于本次信号，不会污染下一次连接。
-        var signal = _disconnectSignal;
-        void OnDisconnected(string reason) => signal.TrySetResult(reason);
-        agent.Disconnected += OnDisconnected;
+        agent.Disconnected += reason => signal.TrySetResult(reason);
+        return agent;
+    }
+
+    /// <summary>未指定接收目录时等待主站下发；主站也无默认目录则回退到本地 tmp。</summary>
+    private static async Task ApplyTargetDirectoryFallbackAsync(SlaveAgent agent)
+    {
+        if (!string.IsNullOrWhiteSpace(agent.TargetDirectory))
+        {
+            return;
+        }
+
+        for (var i = 0; i < 15 && string.IsNullOrWhiteSpace(agent.TargetDirectory); i++)
+        {
+            await Task.Delay(200).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(agent.TargetDirectory))
+        {
+            var fallback = Path.Combine(AppContext.BaseDirectory, "tmp");
+            Directory.CreateDirectory(fallback);
+            agent.TargetDirectory = fallback;
+            await agent.SendNoticeAsync().ConfigureAwait(false);
+            Write($"主站未指定默认接收目录，已使用临时目录作为接收目录：{fallback}");
+        }
+
+        // 记下最终生效的接收目录（可能是主站下发的，也可能是回退的 tmp），重连时沿用。
+        _targetDirectory = agent.TargetDirectory;
+    }
+
+    /// <summary>创建从站代理并连接主站；成功返回 true，失败打印原因返回 false。</summary>
+    private static async Task<bool> TryConnectAsync(MasterBeacon beacon, string clientName, LogService log)
+    {
+        var signal = CreateSignal();
+        _disconnectSignal = signal;
+        var agent = CreateSlaveAgent(log, signal);
 
         try
         {
@@ -1299,7 +1500,6 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            agent.Disconnected -= OnDisconnected;
             if (ReferenceEquals(_activeAgent, agent))
             {
                 _activeAgent = null;
@@ -1315,27 +1515,7 @@ internal static class Program
             ? "本机名称：尚未被主站命名（可在主站侧指定）"
             : $"本机名称：{agent.SlaveName}（由主站指定）");
         SaveUpgradeResume(beacon, _targetDirectory);
-
-        // 未指定接收目录时，先给主站下发默认目录留出时间；主站也没有默认目录则回退到本地 tmp 临时目录。
-        if (string.IsNullOrWhiteSpace(agent.TargetDirectory))
-        {
-            for (var i = 0; i < 15 && string.IsNullOrWhiteSpace(agent.TargetDirectory); i++)
-            {
-                await Task.Delay(200).ConfigureAwait(false);
-            }
-
-            if (string.IsNullOrWhiteSpace(agent.TargetDirectory))
-            {
-                var fallback = Path.Combine(AppContext.BaseDirectory, "tmp");
-                Directory.CreateDirectory(fallback);
-                agent.TargetDirectory = fallback;
-                await agent.SendNoticeAsync().ConfigureAwait(false);
-                Write($"主站未指定默认接收目录，已使用临时目录作为接收目录：{fallback}");
-            }
-        }
-
-        // 记下最终生效的接收目录（可能是主站下发的，也可能是回退的 tmp），重连时沿用。
-        _targetDirectory = agent.TargetDirectory;
+        await ApplyTargetDirectoryFallbackAsync(agent).ConfigureAwait(false);
         return true;
     }
 }

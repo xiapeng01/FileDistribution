@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Windows;
 using System.Windows.Media;
 using FileDistribution.Common;
@@ -24,6 +25,7 @@ public sealed class SlaveViewModel : ObservableObject
     private readonly LogService _log;
     private readonly IDialogService _dialogs;
     private readonly SlaveDiscoveryService _discovery = new();
+    private SlaveListener? _listener;
     private SlaveAgent? _agent;
     private CancellationTokenSource? _autoCts;
     private bool _choiceShown;
@@ -339,8 +341,82 @@ public sealed class SlaveViewModel : ObservableObject
             _log.Info($"将优先自动连接上次的主站：{remembered.EndpointText}");
         }
 
+        StartIncomingListener();
 
         await Task.CompletedTask.ConfigureAwait(true);
+    }
+
+    /// <summary>启动从站监听端口，供主站主动连接；端口为 0 时禁用。</summary>
+    private void StartIncomingListener()
+    {
+        var port = _settings.SlaveListenPort;
+        if (port <= 0)
+        {
+            return;
+        }
+
+        var listener = new SlaveListener(_log);
+        listener.ClientAccepted += HandleIncomingMasterAsync;
+        try
+        {
+            listener.Start(port);
+            _listener = listener;
+        }
+        catch (Exception ex)
+        {
+            listener.ClientAccepted -= HandleIncomingMasterAsync;
+            _log.Warn($"从站监听端口未能启用：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 处理主站主动发起的入站连接。
+    /// 同一从站同一时刻只保留一个会话：已有连接或正在连接时拒绝入站连接，
+    /// 避免主动连接与被动连接互相抢占导致文件操作冲突。
+    /// </summary>
+    private async Task HandleIncomingMasterAsync(TcpClient client)
+    {
+        if (IsConnected || IsConnecting)
+        {
+            _log.Warn($"拒绝主站主动连接（{client.Client.RemoteEndPoint}）：本机已有活跃会话。");
+            client.Close();
+            return;
+        }
+
+        var agent = AttachNewAgent();
+        // 提前登记会话：握手成功后接收循环可能立即触发 Disconnected，
+        // OnAgentDisconnectedAsync 依赖 ReferenceEquals(_agent, agent) 才能正确清理。
+        _agent = agent;
+        IsConnecting = true;
+        try
+        {
+            await agent.AcceptAsync(client, _settings.ClientName, _settings.TargetDirectory)
+                .ConfigureAwait(true);
+            IsConnected = true;
+            Stage = SlaveStage.Waiting;
+            Progress = 0;
+            Detail = "等待主站指令";
+            StatusText = $"已接受主站 {agent.MasterName} 的主动连接";
+            StatusDetail = client.Client.RemoteEndPoint?.ToString() ?? string.Empty;
+            RefreshTargetWarning();
+            RefreshSlaveName(agent.SlaveName);
+            _log.Success($"已接受主站 {agent.MasterName} 的主动连接（{StatusDetail}）");
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_agent, agent))
+            {
+                _agent = null;
+                IsConnected = false;
+            }
+
+            _log.Warn($"主站主动连接握手失败：{ex.Message}");
+            await agent.DisposeAsync().ConfigureAwait(true);
+        }
+        finally
+        {
+            IsConnecting = false;
+        }
     }
 
     public async Task StopAsync()
@@ -359,6 +435,14 @@ public sealed class SlaveViewModel : ObservableObject
 
         _discovery.MastersChanged -= OnMastersChanged;
         _discovery.Stop();
+
+        var listener = _listener;
+        _listener = null;
+        if (listener is not null)
+        {
+            listener.ClientAccepted -= HandleIncomingMasterAsync;
+            await listener.StopAsync().ConfigureAwait(true);
+        }
 
         DisconnectCore("已停止扫描");
         Masters.Clear();
@@ -955,6 +1039,33 @@ public sealed class SlaveViewModel : ObservableObject
         await ConnectAsync(beacon, automatic: false).ConfigureAwait(true);
     }
 
+    /// <summary>创建从站会话并绑定全部界面/业务事件；主动连接与接受主站主动连接共用。</summary>
+    private SlaveAgent AttachNewAgent()
+    {
+        var agent = new SlaveAgent(_log)
+        {
+            TargetDirectory = _settings.TargetDirectory,
+            AccessKey = _settings.AccessKey
+        };
+        agent.StageChanged += (stage, percent, detail) =>
+            UiDispatcher.Post(() => OnAgentStageChanged(agent, stage, percent, detail));
+        agent.JobCompleted += (success, message) =>
+            UiDispatcher.Post(() => OnAgentJobCompleted(agent, success, message));
+        agent.Disconnected += reason =>
+            UiDispatcher.Post(() => _ = OnAgentDisconnectedAsync(agent, reason));
+        agent.TargetDirectoryChanged += path =>
+            UiDispatcher.Post(() => OnTargetDirectoryChangedByMaster(agent, path));
+        agent.UpgradeReady += script =>
+            UiDispatcher.Post(() => _ = OnUpgradeReadyAsync(script));
+        agent.DropUploadRejected += reason =>
+            UiDispatcher.Post(() => OnDropUploadRejected(reason));
+        agent.DropTargetResolved += directory =>
+            UiDispatcher.Post(() => OnDropTargetResolved(directory));
+        agent.SlaveNameChanged += name =>
+            UiDispatcher.Post(() => OnSlaveNameChanged(name));
+        return agent;
+    }
+
     private async Task ConnectAsync(MasterBeacon beacon, bool automatic, bool forceSwitch = false)
     {
         if (IsConnecting || (IsConnected && !forceSwitch))
@@ -977,27 +1088,7 @@ public sealed class SlaveViewModel : ObservableObject
         StatusText = automatic ? $"正在自动连接 {beacon.Name}…" : $"正在连接 {beacon.Name}…";
         StatusDetail = beacon.EndpointText;
 
-        var agent = new SlaveAgent(_log)
-        {
-            TargetDirectory = _settings.TargetDirectory,
-            AccessKey = _settings.AccessKey
-        };
-        agent.StageChanged += (stage, percent, detail) =>
-            UiDispatcher.Post(() => OnAgentStageChanged(agent, stage, percent, detail));
-        agent.JobCompleted += (success, message) =>
-            UiDispatcher.Post(() => OnAgentJobCompleted(agent, success, message));
-        agent.Disconnected += reason =>
-            UiDispatcher.Post(() => _ = OnAgentDisconnectedAsync(agent, reason));
-        agent.TargetDirectoryChanged += path =>
-            UiDispatcher.Post(() => OnTargetDirectoryChangedByMaster(agent, path));
-        agent.UpgradeReady += script =>
-            UiDispatcher.Post(() => _ = OnUpgradeReadyAsync(script));
-        agent.DropUploadRejected += reason =>
-            UiDispatcher.Post(() => OnDropUploadRejected(reason));
-        agent.DropTargetResolved += directory =>
-            UiDispatcher.Post(() => OnDropTargetResolved(directory));
-        agent.SlaveNameChanged += name =>
-            UiDispatcher.Post(() => OnSlaveNameChanged(name));
+        var agent = AttachNewAgent();
 
         try
         {
