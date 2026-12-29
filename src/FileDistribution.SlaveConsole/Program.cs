@@ -81,6 +81,7 @@ internal static class Program
     private static LogService? _log;
     private static bool _incomingBusy;
     private static bool _incomingSession;
+    private static CancellationTokenSource? _connectAttemptCts;
     private const string IncomingConnectedReason = "主站主动连接已建立";
     private static bool _resumeUpgrade;
     private static string? _lastDiscoverySummary;
@@ -641,6 +642,11 @@ internal static class Program
 
                 if (!await TryConnectAsync(selected, clientName, log).ConfigureAwait(false))
                 {
+                    if (_incomingSession)
+                    {
+                        continue;
+                    }
+
                     Write("连接失败，重新进入主站选择流程…");
 
                     // 指定的主机连不上：不再重试该地址，后续一律走扫描流程。
@@ -1333,6 +1339,20 @@ internal static class Program
                 return;
             }
 
+            var pendingConnect = _connectAttemptCts;
+            if (pendingConnect is not null)
+            {
+                Write("收到主站主动连接，打断当前扫描/连接尝试并响应主站…");
+                try
+                {
+                    pendingConnect.Cancel();
+                }
+                catch
+                {
+                    // 忽略。
+                }
+            }
+
             _incomingBusy = true;
             _incomingSession = true;
             signal = _disconnectSignal = CreateSignal();
@@ -1493,10 +1513,15 @@ internal static class Program
         var signal = CreateSignal();
         _disconnectSignal = signal;
         var agent = CreateSlaveAgent(log, signal);
+        using var attemptCts = new CancellationTokenSource();
+        lock (SessionLock)
+        {
+            _connectAttemptCts = attemptCts;
+        }
 
         try
         {
-            await agent.ConnectAsync(beacon, clientName, _targetDirectory).ConfigureAwait(false);
+            await agent.ConnectAsync(beacon, clientName, _targetDirectory, attemptCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1506,8 +1531,24 @@ internal static class Program
             }
 
             await agent.DisposeAsync().ConfigureAwait(false);
+            if (_incomingSession || attemptCts.IsCancellationRequested)
+            {
+                log.Info($"主动连接 {beacon.Host}:{beacon.Port} 已被主站主动连接打断。");
+                return false;
+            }
+
             log.Error($"连接 {beacon.Host}:{beacon.Port} 失败：{ex.Message}");
             return false;
+        }
+        finally
+        {
+            lock (SessionLock)
+            {
+                if (ReferenceEquals(_connectAttemptCts, attemptCts))
+                {
+                    _connectAttemptCts = null;
+                }
+            }
         }
 
         Write($"已连接主站：{agent.MasterName}（{agent.MasterHost}:{agent.MasterPort}），等待分发…");

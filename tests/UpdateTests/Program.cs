@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -55,6 +58,7 @@ static class Program
             await Run("update_settings_roundtrip", UpdateSettingsRoundTrip);
             await Run("update_settings_read_write_same_path", UpdateSettingsReadWriteSamePath);
             await Run("active_slave_connection_chain", ActiveSlaveConnectionChain);
+            await Run("active_slave_preempts_connect_attempt", ActiveSlavePreemptsConnectAttempt);
             await Run("update_config_not_overwritten", UpdateConfigNotOverwritten);
             await Run("update_zip_upgrade_chain", UpdateZipUpgradeChain);
             await Run("update_helper_upgrade_chain", UpdateHelperUpgradeChain);
@@ -397,6 +401,114 @@ static class Program
             await master.StopAsync();
             if (acceptedAgent is not null) await acceptedAgent.DisposeAsync();
         }
+    }
+
+    /// <summary>
+    /// 从站正在尝试主动连接主站（已发出 Hello、卡在等待 HelloAck）时，
+    /// 主站主动连入必须打断该尝试并成功建立会话。
+    /// </summary>
+    static async Task ActiveSlavePreemptsConnectAttempt()
+    {
+        var exe = FindConsoleSlaveExe();
+        if (exe is null)
+        {
+            Console.WriteLine("      [诊断] 未找到控制台从站可执行文件，跳过抢占测试");
+            return;
+        }
+
+        var log = new LogService();
+        var basePort = 60000 + Random.Shared.Next(300);
+        var fakeMasterPort = basePort;
+        var listenPort = basePort + 1;
+        var realMasterPort = basePort + 2;
+        var discoveryPort = basePort + 3;
+
+        // 假主站：接受 TCP 但不回 HelloAck，让控制台从站卡在主动连接握手阶段。
+        var fakeMaster = new TcpListener(IPAddress.Loopback, fakeMasterPort);
+        fakeMaster.Start();
+        var outboundStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        TcpClient? outbound = null;
+        var fakeAcceptTask = Task.Run(async () =>
+        {
+            try
+            {
+                outbound = await fakeMaster.AcceptTcpClientAsync();
+                outboundStarted.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                outboundStarted.TrySetException(ex);
+            }
+        });
+
+        var master = new MasterServer(log) { EnableDiscovery = false };
+        var added = new TaskCompletionSource<SlaveConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        master.SessionAdded += c => added.TrySetResult(c);
+
+        Process? slaveProcess = null;
+        try
+        {
+            await master.StartAsync(realMasterPort, discoveryPort, AppSettings.RemoteDesktopPortDisabled);
+
+            var psi = new ProcessStartInfo(exe)
+            {
+                WorkingDirectory = Path.GetDirectoryName(exe)!,
+                Arguments = $"--listen-port {listenPort} host 127.0.0.1 port {fakeMasterPort}",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            slaveProcess = Process.Start(psi) ?? throw new Exception("无法启动控制台从站进程");
+
+            await outboundStarted.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            await Task.Delay(300);
+
+            var displayName = await master.ConnectToSlaveAsync("127.0.0.1", listenPort);
+            Assert(!string.IsNullOrEmpty(displayName), "从站应打断主动连接尝试并响应主站主动连接");
+            var session = await added.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            AssertEqual(1, master.SessionCount, "抢占成功后主站会话数应为 1");
+            Assert(master.GetSessions().Contains(session), "抢占成功的从站应进入会话列表");
+        }
+        finally
+        {
+            try { outbound?.Close(); } catch { }
+            try { fakeMaster.Stop(); } catch { }
+            try { await fakeAcceptTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+
+            if (slaveProcess is not null)
+            {
+                try { if (!slaveProcess.HasExited) slaveProcess.Kill(entireProcessTree: true); } catch { }
+                slaveProcess.Dispose();
+            }
+
+            await master.StopAsync();
+        }
+    }
+
+    static string? FindConsoleSlaveExe()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, ".git"))
+               && !File.Exists(Path.Combine(dir.FullName, ".git")))
+        {
+            dir = dir.Parent;
+        }
+
+        if (dir is null)
+        {
+            return null;
+        }
+
+        foreach (var config in new[] { "Release", "Debug" })
+        {
+            var candidate = Path.Combine(dir.FullName, "src", "FileDistribution.SlaveConsole",
+                "bin", config, "net10.0-windows", "FileDistribution.SlaveConsole.exe");
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
     }
 
     // ---------- T7 升级不得覆盖本项目的 settings.json ----------

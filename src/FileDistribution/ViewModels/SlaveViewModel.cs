@@ -28,6 +28,9 @@ public sealed class SlaveViewModel : ObservableObject
     private SlaveListener? _listener;
     private SlaveAgent? _agent;
     private CancellationTokenSource? _autoCts;
+    private readonly object _sessionGate = new();
+    private CancellationTokenSource? _connectAttemptCts;
+    private bool _incomingBusy;
     private bool _choiceShown;
     private int _lastCandidateCount;
     private int _emptyScanRounds;
@@ -371,51 +374,111 @@ public sealed class SlaveViewModel : ObservableObject
 
     /// <summary>
     /// 处理主站主动发起的入站连接。
-    /// 同一从站同一时刻只保留一个会话：已有连接或正在连接时拒绝入站连接，
-    /// 避免主动连接与被动连接互相抢占导致文件操作冲突。
+    /// 只要本机尚未处于「已连接」状态，就打断当前扫描/主动连接尝试并立即响应主站；
+    /// 仅当已经存在活跃会话时拒绝新的入站连接，避免主动/被动连接互相抢占。
     /// </summary>
     private async Task HandleIncomingMasterAsync(TcpClient client)
     {
-        if (IsConnected || IsConnecting)
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        SlaveAgent? agent = null;
+
+        void Accept()
+        {
+            lock (_sessionGate)
+            {
+                if (IsConnected || _incomingBusy)
+                {
+                    gate.TrySetResult(false);
+                    return;
+                }
+
+                var pendingConnect = _connectAttemptCts;
+                if (IsConnecting || pendingConnect is not null)
+                {
+                    _log.Info($"收到主站主动连接（{client.Client.RemoteEndPoint}），打断当前扫描/连接尝试并响应主站。");
+                    try
+                    {
+                        pendingConnect?.Cancel();
+                    }
+                    catch
+                    {
+                        // 忽略。
+                    }
+                }
+
+                agent = AttachNewAgent();
+                // 提前登记会话：握手成功后接收循环可能立即触发 Disconnected，
+                // OnAgentDisconnectedAsync 依赖 ReferenceEquals(_agent, agent) 才能正确清理。
+                _agent = agent;
+                _incomingBusy = true;
+                IsConnected = false;
+                IsConnecting = true;
+                StatusText = "正在接受主站主动连接…";
+                StatusDetail = client.Client.RemoteEndPoint?.ToString() ?? string.Empty;
+                gate.TrySetResult(true);
+            }
+        }
+
+        if (UiDispatcher.PostAction is null)
+        {
+            Accept();
+        }
+        else
+        {
+            UiDispatcher.Post(Accept);
+        }
+
+        if (!await gate.Task.ConfigureAwait(true) || agent is null)
         {
             _log.Warn($"拒绝主站主动连接（{client.Client.RemoteEndPoint}）：本机已有活跃会话。");
             client.Close();
             return;
         }
 
-        var agent = AttachNewAgent();
-        // 提前登记会话：握手成功后接收循环可能立即触发 Disconnected，
-        // OnAgentDisconnectedAsync 依赖 ReferenceEquals(_agent, agent) 才能正确清理。
-        _agent = agent;
-        IsConnecting = true;
+        var incoming = agent;
         try
         {
-            await agent.AcceptAsync(client, _settings.ClientName, _settings.TargetDirectory)
+            await incoming.AcceptAsync(client, _settings.ClientName, _settings.TargetDirectory)
                 .ConfigureAwait(true);
+            if (!ReferenceEquals(_agent, incoming))
+            {
+                await incoming.DisposeAsync().ConfigureAwait(true);
+                return;
+            }
+
+            IsConnecting = false;
             IsConnected = true;
             Stage = SlaveStage.Waiting;
             Progress = 0;
             Detail = "等待主站指令";
-            StatusText = $"已接受主站 {agent.MasterName} 的主动连接";
+            StatusText = $"已接受主站 {incoming.MasterName} 的主动连接";
             StatusDetail = client.Client.RemoteEndPoint?.ToString() ?? string.Empty;
             RefreshTargetWarning();
-            RefreshSlaveName(agent.SlaveName);
-            _log.Success($"已接受主站 {agent.MasterName} 的主动连接（{StatusDetail}）");
+            RefreshSlaveName(incoming.SlaveName);
+            _log.Success($"已接受主站 {incoming.MasterName} 的主动连接（{StatusDetail}）");
         }
         catch (Exception ex)
         {
-            if (ReferenceEquals(_agent, agent))
+            if (ReferenceEquals(_agent, incoming))
             {
                 _agent = null;
                 IsConnected = false;
             }
 
             _log.Warn($"主站主动连接握手失败：{ex.Message}");
-            await agent.DisposeAsync().ConfigureAwait(true);
+            await incoming.DisposeAsync().ConfigureAwait(true);
         }
         finally
         {
-            IsConnecting = false;
+            lock (_sessionGate)
+            {
+                _incomingBusy = false;
+            }
+
+            if (ReferenceEquals(_agent, incoming))
+            {
+                IsConnecting = false;
+            }
         }
     }
 
@@ -714,6 +777,11 @@ public sealed class SlaveViewModel : ObservableObject
 
             await ConnectAsync(beacon, automatic: false).ConfigureAwait(true);
 
+            if (_incomingBusy)
+            {
+                return;
+            }
+
             if (IsConnected)
             {
                 _log.Success($"已切换到手动添加的主站：{_agent?.MasterName ?? beacon.Name}");
@@ -815,7 +883,7 @@ public sealed class SlaveViewModel : ObservableObject
         {
             try
             {
-                if (IsAutoConnect && !IsConnected && !IsConnecting)
+                if (IsAutoConnect && !IsConnected && !IsConnecting && !_incomingBusy)
                 {
                     // 手动添加的主站优先：直连尝试并以结果为准，而不是只依赖 UDP 扫描被动发现。
                     if (DateTime.UtcNow >= _nextManualAttemptUtc)
@@ -823,7 +891,7 @@ public sealed class SlaveViewModel : ObservableObject
                         await TryConnectManualMastersAsync(Masters.ToList()).ConfigureAwait(true);
                     }
 
-                    if (!IsConnected && !IsConnecting)
+                    if (!IsConnected && !IsConnecting && !_incomingBusy)
                     {
                         var candidates = Masters.ToList();
                         if (candidates.Count > 0)
@@ -932,6 +1000,11 @@ public sealed class SlaveViewModel : ObservableObject
                 continue;
             }
 
+            if (_incomingBusy || IsConnected || IsConnecting)
+            {
+                return;
+            }
+
             StatusText = $"正在尝试连接手动添加的主站 {endpointText}…";
             _log.Info($"正在直连手动添加的主站 {endpointText}…");
 
@@ -939,6 +1012,11 @@ public sealed class SlaveViewModel : ObservableObject
             var beacon = CreateDirectBeacon(address);
 
             await ConnectAsync(beacon, automatic: true).ConfigureAwait(true);
+
+            if (_incomingBusy)
+            {
+                return;
+            }
 
             if (IsConnected)
             {
@@ -1089,11 +1167,23 @@ public sealed class SlaveViewModel : ObservableObject
         StatusDetail = beacon.EndpointText;
 
         var agent = AttachNewAgent();
+        var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(_autoCts?.Token ?? CancellationToken.None);
+        lock (_sessionGate)
+        {
+            _connectAttemptCts = attemptCts;
+        }
 
         try
         {
-            await agent.ConnectAsync(beacon, _settings.ClientName, _settings.TargetDirectory)
+            await agent.ConnectAsync(beacon, _settings.ClientName, _settings.TargetDirectory, attemptCts.Token)
                 .ConfigureAwait(true);
+
+            // 握手刚完成但主站主动连接已抢先接入：放弃本次结果，保持单会话。
+            if (_incomingBusy)
+            {
+                await agent.DisposeAsync().ConfigureAwait(true);
+                return;
+            }
 
             _agent = agent;
             IsConnected = true;
@@ -1121,6 +1211,13 @@ public sealed class SlaveViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (_incomingBusy || attemptCts.IsCancellationRequested)
+            {
+                _log.Info($"主动连接 {beacon.Name} 已被主站主动连接打断。");
+                await agent.DisposeAsync().ConfigureAwait(true);
+                return;
+            }
+
             _log.Warn($"连接主站 {beacon.Name} 失败：{ex.Message}");
             if (previous is not null)
             {
@@ -1146,7 +1243,19 @@ public sealed class SlaveViewModel : ObservableObject
         }
         finally
         {
-            IsConnecting = false;
+            lock (_sessionGate)
+            {
+                if (ReferenceEquals(_connectAttemptCts, attemptCts))
+                {
+                    _connectAttemptCts = null;
+                }
+            }
+
+            attemptCts.Dispose();
+            if (!_incomingBusy)
+            {
+                IsConnecting = false;
+            }
         }
     }
 

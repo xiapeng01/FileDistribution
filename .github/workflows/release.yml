@@ -211,6 +211,10 @@ jobs:
             --generate-notes `
             --target $env:GITHUB_SHA
 
+      - name: 编译控制台从站（供主动连接抢占回归测试）
+        shell: pwsh
+        run: dotnet build src/FileDistribution.SlaveConsole/FileDistribution.SlaveConsole.csproj -c Release --nologo
+
       - name: 自动更新回归测试
         shell: pwsh
         run: |
