@@ -72,7 +72,11 @@ public partial class MasterView : UserControl
     private void OnSlaveContextMenuOpening(object sender, ContextMenuEventArgs e)
     {
         // ContextMenuOpening 由拥有菜单的卡片 Border 引发，sender 即被右击的卡片。
-        var menu = sender as ContextMenu ?? (sender as FrameworkElement)?.ContextMenu;
+        // 注意：此时 ContextMenuService 尚未给 menu.PlacementTarget 赋值，
+        // 因此必须从 sender（或 OriginalSource 所在的 ListBoxItem）取从站，
+        // 否则会误报「无法确定右键菜单对应的从站」。
+        var owner = sender as FrameworkElement;
+        var menu = sender as ContextMenu ?? owner?.ContextMenu;
         if (menu is null || DataContext is not MasterViewModel viewModel)
         {
             MessageBox.Show("无法打开从站菜单：页面数据上下文不可用。", "操作失败",
@@ -80,15 +84,19 @@ public partial class MasterView : UserControl
             return;
         }
 
-        // 目标从站：右键时 ContextMenuService 会先把 PlacementTarget 设为被右击的卡片；
-        // 万一没设上，回退用菜单自己的 DataContext（卡片上的 ContextMenu 会继承它）。
-        var slave = (menu.PlacementTarget as FrameworkElement)?.DataContext as SlaveConnection
-                    ?? menu.DataContext as SlaveConnection;
+        var slave = owner?.DataContext as SlaveConnection
+                    ?? (menu.PlacementTarget as FrameworkElement)?.DataContext as SlaveConnection
+                    ?? menu.DataContext as SlaveConnection
+                    ?? (e.OriginalSource is DependencyObject source
+                        ? FindAncestor<ListBoxItem>(source)?.DataContext as SlaveConnection
+                        : null);
         if (slave is null)
         {
             viewModel.ShowError("操作失败", "无法确定右键菜单对应的从站，请重新右键点击从站卡片后再试。");
             return;
         }
+
+        menu.DataContext = slave;
 
         // 弹出菜单在独立的弹出层里，拿不到页面上的 DataContext，绑定求值时机也不可靠，
         // 因此直接给每个菜单项装上命令与命令参数：命令来自主站 ViewModel，
