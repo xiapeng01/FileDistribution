@@ -68,6 +68,15 @@ public partial class MasterView : UserControl
         box.MoveFocus(new TraversalRequest(FocusNavigationDirection.Next));
     }
 
+    /// <summary>鼠标移到从站卡片上就选中它，使高亮与右键操作目标始终跟随指针。</summary>
+    private void OnSlaveItemMouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is ListBoxItem item && !item.IsSelected)
+        {
+            item.IsSelected = true;
+        }
+    }
+
     /// <summary>从站卡片弹出右键菜单时，给菜单项装上命令与命令参数。</summary>
     private void OnSlaveContextMenuOpening(object sender, ContextMenuEventArgs e)
     {

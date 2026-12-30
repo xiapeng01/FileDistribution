@@ -418,6 +418,7 @@
                                 <Setter Property="Background" Value="{StaticResource SoftBackground}" />
                                 <Setter Property="BorderBrush" Value="{StaticResource BorderLight}" />
                                 <Setter Property="BorderThickness" Value="1" />
+                                <EventSetter Event="MouseEnter" Handler="OnSlaveItemMouseEnter" />
                                 <Style.Triggers>
                                     <Trigger Property="IsMouseOver" Value="True">
                                         <Setter Property="Background" Value="#F3F5FF" />
