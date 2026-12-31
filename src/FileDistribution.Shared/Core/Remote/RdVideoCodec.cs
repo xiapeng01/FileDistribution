@@ -590,7 +590,7 @@ public static class RdMf
 /// <summary>主站侧 H.264 解码器：把 Annex-B NAL 字节流解码为 GDI 位图。</summary>
 public sealed class RdH264Decoder : IDisposable
 {
-    private readonly RdMf.IMFTransform _mft;
+    private RdMf.IMFTransform? _mft;
     private int _width;
     private int _height;
     private long _timestamp;
@@ -610,9 +610,44 @@ public sealed class RdH264Decoder : IDisposable
             throw new PlatformNotSupportedException("Media Foundation 不可用。");
         }
 
+        Initialize();
+    }
+
+    private void Initialize()
+    {
         _mft = RdMf.FindMft(RdMf.MftCategoryVideoDecoder, RdMf.MfVideoFormatH264, Guid.Empty)
                ?? throw new PlatformNotSupportedException("未找到系统 H.264 解码器 MFT。");
         SetCodecLowLatency();
+    }
+
+    /// <summary>
+    /// 整体重建解码器。从站切换画质会改变分辨率/编码参数，MFT 的旧输入输出类型
+    /// 无法解码新流（表现为持续无输出、画面冻结），必须释放后重建，由下一帧
+    /// 带内 SPS/PPS 重新完成配置。
+    /// </summary>
+    public void Reset()
+    {
+        if (_disposed || _mft is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Marshal.ReleaseComObject(_mft);
+        }
+        catch (Exception)
+        {
+            // 已释放的 COM 对象忽略。
+        }
+
+        _mft = null;
+        _configured = false;
+        _decoderProvidesSamples = false;
+        _timestamp = 0;
+        _width = 0;
+        _height = 0;
+        Initialize();
     }
 
     private void SetCodecLowLatency()
@@ -642,8 +677,21 @@ public sealed class RdH264Decoder : IDisposable
             return null;
         }
 
+        // 带内 SPS/PPS：分辨率与当前配置不一致说明从站切换了画质（编码器重建），
+        // 必须整体重建解码器，否则 MFT 用旧类型解码新流会永远无输出。
+        byte[]? sequenceHeader = null;
         try
         {
+            sequenceHeader = ExtractSequenceHeader(nalData);
+            if (sequenceHeader is not null && _configured)
+            {
+                var (newWidth, newHeight) = ParseSpsSize(sequenceHeader);
+                if (newWidth > 0 && newHeight > 0 && (newWidth != _width || newHeight != _height))
+                {
+                    Reset();
+                }
+            }
+
             if (!_configured)
             {
                 Configure(nalData);
@@ -654,7 +702,7 @@ public sealed class RdH264Decoder : IDisposable
             int hr;
             try
             {
-                hr = _mft.ProcessInput(0, sample, 0);
+                hr = _mft!.ProcessInput(0, sample, 0);
             }
             finally
             {
@@ -663,7 +711,13 @@ public sealed class RdH264Decoder : IDisposable
 
             if (hr < 0)
             {
-                // 参考帧缺失导致解码器拒绝输入，等待主站请求 IDR 恢复。
+                // 参考帧缺失或解码器状态异常导致拒绝输入；若该帧自带 SPS/PPS，
+                // 重建解码器，让下一个关键帧重新完成配置恢复画面。
+                if (sequenceHeader is not null)
+                {
+                    Reset();
+                }
+
                 return null;
             }
 
@@ -678,7 +732,7 @@ public sealed class RdH264Decoder : IDisposable
                 };
                 try
                 {
-                    hr = _mft.ProcessOutput(0, 1, ref output, out _);
+                    hr = _mft!.ProcessOutput(0, 1, ref output, out _);
                     if (hr == RdMf.MfEStreamChange)
                     {
                         RefreshOutputType();
@@ -692,6 +746,11 @@ public sealed class RdH264Decoder : IDisposable
 
                     if (hr < 0)
                     {
+                        if (sequenceHeader is not null)
+                        {
+                            Reset();
+                        }
+
                         return null;
                     }
 
@@ -722,7 +781,13 @@ public sealed class RdH264Decoder : IDisposable
         }
         catch (Exception)
         {
-            // 解码失败按无画面处理，等待下一个关键帧恢复。
+            // 解码失败按无画面处理；若该帧自带 SPS/PPS 则重建解码器，
+            // 让下一个关键帧重新配置，避免解码器进入无法恢复的坏状态。
+            if (sequenceHeader is not null)
+            {
+                Reset();
+            }
+
             return null;
         }
     }
@@ -746,7 +811,7 @@ public sealed class RdH264Decoder : IDisposable
         {
             // SPS/PPS 随首帧带内传输，输入类型不重复设置序列头。
 
-            int hr = _mft.SetInputType(0, input, 0);
+            int hr = _mft!.SetInputType(0, input, 0);
             if (hr < 0) throw new COMException($"H.264 解码器 SetInputType 失败：0x{hr:X8}", hr);
 
             var output = RdMf.CreateType(RdMf.MfVideoFormatNv12, width, height, 15, 0);
@@ -760,7 +825,7 @@ public sealed class RdH264Decoder : IDisposable
                 Marshal.ReleaseComObject(output);
             }
 
-            if (_mft.GetOutputStreamInfo(0, out var info) >= 0)
+            if (_mft!.GetOutputStreamInfo(0, out var info) >= 0)
             {
                 _decoderProvidesSamples = (info.dwFlags & 0x10) != 0; // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
             }
@@ -923,7 +988,7 @@ public sealed class RdH264Decoder : IDisposable
 
     private void RefreshOutputType()
     {
-        if (_mft.GetOutputCurrentType(0, out var type) < 0)
+        if (_mft is null || _mft.GetOutputCurrentType(0, out var type) < 0)
         {
             return;
         }
@@ -1015,7 +1080,12 @@ public sealed class RdH264Decoder : IDisposable
         }
 
         _disposed = true;
-        Marshal.ReleaseComObject(_mft);
+        if (_mft is not null)
+        {
+            Marshal.ReleaseComObject(_mft);
+            _mft = null;
+        }
+
         RdMf.Shutdown();
     }
 }

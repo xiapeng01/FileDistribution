@@ -458,6 +458,7 @@ public sealed class RdUdpSender : IAsyncDisposable
         try
         {
             _udp.Client.ReceiveBufferSize = RdFrame.MinReceiveBufferSize;
+            _udp.Client.SendBufferSize = RdFrame.MinReceiveBufferSize;
         }
         catch (SocketException)
         {
@@ -526,9 +527,16 @@ public sealed class RdUdpSender : IAsyncDisposable
         await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            foreach (var packet in packets)
+            for (var i = 0; i < packets.Count; i++)
             {
-                await _udp.SendAsync(packet, _masterEndPoint, cancellationToken).ConfigureAwait(false);
+                // 大帧（如原画关键帧可达数百个分片）突发限速：每 128 片让出 1ms，
+                // 避免瞬时突发压满接收端内核缓冲造成整帧丢失。
+                if (i > 0 && i % 128 == 0)
+                {
+                    await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+                }
+
+                await _udp.SendAsync(packets[i], _masterEndPoint, cancellationToken).ConfigureAwait(false);
             }
         }
         finally

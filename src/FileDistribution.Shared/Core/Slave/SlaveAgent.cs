@@ -760,7 +760,9 @@ public sealed class SlaveAgent : IAsyncDisposable
             var height = Math.Max(2, (int)Math.Round(bounds.Height * preset.Scale));
             width -= width & 1;
             height -= height & 1;
-            if (_rdVideoEncoder is not null && _rdVideoEncoder.Width == width && _rdVideoEncoder.Height == height)
+            if (_rdVideoEncoder is not null && _rdVideoEncoder.Width == width && _rdVideoEncoder.Height == height
+                && _rdVideoEncoder.Fps == Math.Max(1, preset.Fps)
+                && _rdVideoEncoder.BitrateBps == preset.GetBitrateBps())
             {
                 return;
             }

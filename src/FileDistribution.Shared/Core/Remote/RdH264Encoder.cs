@@ -15,6 +15,7 @@ public sealed class RdH264Encoder : IDisposable
     private readonly int _width;
     private readonly int _height;
     private readonly int _fps;
+    private readonly uint _bitrateBps;
     private readonly long _duration;
     private readonly uint _maxOutputSize;
     private readonly byte[]? _sequenceHeader;
@@ -26,6 +27,8 @@ public sealed class RdH264Encoder : IDisposable
 
     public int Width => _width;
     public int Height => _height;
+    public int Fps => _fps;
+    public uint BitrateBps => _bitrateBps;
 
     public RdH264Encoder(int width, int height, int fps, uint bitrateBps)
     {
@@ -37,6 +40,7 @@ public sealed class RdH264Encoder : IDisposable
         _width = width;
         _height = height;
         _fps = fps;
+        _bitrateBps = bitrateBps;
         _duration = 10_000_000L / Math.Max(1, fps);
         _mft = RdMf.FindMft(RdMf.MftCategoryVideoEncoder, RdMf.MfVideoFormatNv12, RdMf.MfVideoFormatH264)
                ?? throw new PlatformNotSupportedException("未找到系统 H.264 编码器 MFT。");

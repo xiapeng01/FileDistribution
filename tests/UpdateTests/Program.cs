@@ -73,6 +73,7 @@ static class Program
             await Run("rd_frame_decoder_delta_and_cursor", RdFrameDecoderDeltaAndCursor);
             await Run("rd_udp_receiver_auth", RdUdpReceiverAuth);
             await Run("rd_video_h264_roundtrip", RdVideoH264Roundtrip);
+            await Run("rd_video_gop_switch_diag", RdVideoGopSwitchDiag);
             await Run("rd_video_fec_split_recover", RdVideoFecSplitRecover);
             await Run("rd_video_nack_auth", RdVideoNackAuth);
             await Run("rd_video_udp_stream_end_to_end", RdVideoUdpStreamEndToEnd);
@@ -904,6 +905,130 @@ static class Program
         Assert(decoded >= 3, $"H.264 解码帧数不足：{decoded}/{streams.Count}");
         Console.WriteLine($"      [诊断] 编码 {streams.Count} 帧，解码 {decoded} 帧，首帧 {streams[0].Length} 字节");
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 诊断与回归：验证 GOP=1 是否每帧 IDR、中途丢帧后解码能否恢复、
+    /// 分辨率切换（切换画质时编码器重建）后同一个解码器能否继续解码。
+    /// </summary>
+    static Task RdVideoGopSwitchDiag()
+    {
+        var diag = FileDistribution.Core.Remote.RdMf.DiagnoseH264();
+        Console.WriteLine("      [诊断] " + diag);
+        if (!diag.StartsWith("OK", StringComparison.Ordinal))
+        {
+            return Task.CompletedTask;
+        }
+
+        // 1) GOP 检查：不强制关键帧时是否每帧都是 IDR。
+        using (var encoder = new FileDistribution.Core.Remote.RdH264Encoder(320, 240, 30, 3_000_000))
+        using (var bitmap = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.PixelFormat.Format32bppRgb))
+        {
+            var total = 0;
+            var idr = 0;
+            for (var i = 0; i < 12; i++)
+            {
+                DrawMovingSquare(bitmap, i, 320, 240);
+                if (!encoder.Encode(bitmap, false, out var nal, out var isKey) || nal.Length == 0)
+                {
+                    continue;
+                }
+
+                total++;
+                if (isKey)
+                {
+                    idr++;
+                }
+            }
+
+            Console.WriteLine($"      [诊断] GOP 检查：{total} 帧中 IDR {idr} 帧");
+            Assert(idr == total, $"GOP=1 未生效：{total} 帧中只有 {idr} 帧 IDR");
+        }
+
+        // 2) 丢帧恢复：跳过 2 帧后解码应能立即从下一个 IDR 恢复。
+        using (var encoder = new FileDistribution.Core.Remote.RdH264Encoder(320, 240, 30, 3_000_000))
+        using (var decoder = new FileDistribution.Core.Remote.RdH264Decoder())
+        using (var bitmap = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.PixelFormat.Format32bppRgb))
+        {
+            var streams = new List<byte[]>();
+            for (var i = 0; i < 8; i++)
+            {
+                DrawMovingSquare(bitmap, i, 320, 240);
+                if (encoder.Encode(bitmap, i == 0, out var nal, out _) && nal.Length > 0)
+                {
+                    streams.Add(nal);
+                }
+            }
+
+            // 模拟丢帧：解码第 1 帧后丢弃第 2、3 帧。
+            var recoveredAfter = -1;
+            using (var _ = decoder.Decode(streams[0])) { }
+            for (var i = 3; i < streams.Count; i++)
+            {
+                using var frame = decoder.Decode(streams[i]);
+                if (frame is not null && recoveredAfter < 0)
+                {
+                    recoveredAfter = i;
+                }
+            }
+
+            Console.WriteLine($"      [诊断] 丢帧恢复：丢 2 帧后第 {recoveredAfter} 帧恢复解码");
+            Assert(recoveredAfter >= 0, "丢帧后解码器未能恢复");
+        }
+
+        // 3) 分辨率切换：同一个解码器从 640x480 流切到 320x240 流（模拟主从站切换画质）。
+        using (var decoder = new FileDistribution.Core.Remote.RdH264Decoder())
+        {
+            var firstNulls = EncodeDecodeSize(640, 480, decoder, out var firstOk);
+            var secondNulls = EncodeDecodeSize(320, 240, decoder, out var secondOk);
+            Console.WriteLine($"      [诊断] 分辨率切换：640x480 解码 {firstOk} 帧（前 {firstNulls} 帧无输出），" +
+                              $"切到 320x240 后解码 {secondOk} 帧（前 {secondNulls} 帧无输出）");
+            Assert(firstOk >= 2, "640x480 阶段解码帧数不足");
+            Assert(secondOk >= 2, $"分辨率切换后解码器无法恢复（无输出 {secondNulls} 帧后仅 {secondOk} 帧成功）");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    static int EncodeDecodeSize(int width, int height, FileDistribution.Core.Remote.RdH264Decoder decoder, out int decoded)
+    {
+        using var encoder = new FileDistribution.Core.Remote.RdH264Encoder(width, height, 30, 3_000_000);
+        using var bitmap = new System.Drawing.Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        decoded = 0;
+        var nulls = 0;
+        var leadingNulls = -1;
+        for (var i = 0; i < 8; i++)
+        {
+            DrawMovingSquare(bitmap, i, width, height);
+            if (!encoder.Encode(bitmap, i == 0, out var nal, out _) || nal.Length == 0)
+            {
+                continue;
+            }
+
+            using var frame = decoder.Decode(nal);
+            if (frame is null)
+            {
+                nulls++;
+                continue;
+            }
+
+            if (leadingNulls < 0)
+            {
+                leadingNulls = nulls;
+            }
+
+            decoded++;
+        }
+
+        return leadingNulls < 0 ? nulls : leadingNulls;
+    }
+
+    static void DrawMovingSquare(System.Drawing.Bitmap bitmap, int i, int width, int height)
+    {
+        using var g = System.Drawing.Graphics.FromImage(bitmap);
+        g.Clear(i % 2 == 0 ? System.Drawing.Color.CornflowerBlue : System.Drawing.Color.SeaGreen);
+        using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
+        g.FillRectangle(brush, (i * 20) % Math.Max(1, width - 40), 20, 40, 40);
     }
 
     static Task RdVideoFecSplitRecover()
