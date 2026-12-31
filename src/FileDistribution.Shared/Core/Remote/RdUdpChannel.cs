@@ -13,6 +13,7 @@ public sealed class RdUdpReceiver : IAsyncDisposable
     private readonly UdpClient _udp;
     private readonly CancellationTokenSource _cts = new();
     private readonly Dictionary<ushort, Reassembly> _pending = new();
+    private readonly Dictionary<ushort, VideoReassembly> _videoPending = new();
     private readonly Dictionary<ushort, SessionAuth> _sessions = new();
     private readonly SemaphoreSlim _pendingLock = new(1, 1);
     private Task? _loop;
@@ -76,6 +77,7 @@ public sealed class RdUdpReceiver : IAsyncDisposable
         lock (_pendingLock)
         {
             _pending.Remove(sessionId);
+            _videoPending.Remove(sessionId);
         }
     }
 
@@ -90,6 +92,7 @@ public sealed class RdUdpReceiver : IAsyncDisposable
         lock (_pendingLock)
         {
             _pending.Remove(sessionId);
+            _videoPending.Remove(sessionId);
         }
     }
 
@@ -137,7 +140,22 @@ public sealed class RdUdpReceiver : IAsyncDisposable
                     continue;
                 }
 
-                var completed = await AcceptFragmentAsync(header, payload, cancellationToken).ConfigureAwait(false);
+                byte[]? completed;
+                if (header.Type == RdMessageTypes.Nack)
+                {
+                    continue; // NACK 仅主站发往从站，接收端忽略。
+                }
+
+                if (header.Format == RdScreenFrameCodec.FormatH264)
+                {
+                    completed = await AcceptVideoShardAsync(header, payload,
+                        received.RemoteEndPoint, auth, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    completed = await AcceptFragmentAsync(header, payload, cancellationToken).ConfigureAwait(false);
+                }
+
                 if (completed is not null)
                 {
                     Interlocked.Increment(ref _receivedFrames);
@@ -251,6 +269,83 @@ public sealed class RdUdpReceiver : IAsyncDisposable
         }
     }
 
+    /// <summary>接收 H.264 视频流的一个 FEC 分片，必要时通过 XOR 恢复或发送 NACK。</summary>
+    private async Task<byte[]?> AcceptVideoShardAsync(RdFrameHeader header, byte[] shard,
+        IPEndPoint senderEndPoint, SessionAuth auth, CancellationToken cancellationToken)
+    {
+        await _pendingLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_videoPending.TryGetValue(header.SessionId, out var session))
+            {
+                session = new VideoReassembly();
+                _videoPending[header.SessionId] = session;
+            }
+
+            var forward = unchecked((ushort)(header.FrameNo - session.LastFrameNo));
+            if (session.HasFrame && forward > ushort.MaxValue / 2)
+            {
+                return null; // 旧帧，丢弃以保持最新画面。
+            }
+
+            if (!session.HasFrame || forward != 0)
+            {
+                if (session.HasFrame && forward > 1)
+                {
+                    Interlocked.Add(ref _droppedFrames, forward - 1);
+                }
+
+                session.HasFrame = true;
+                session.LastFrameNo = header.FrameNo;
+                session.Frames.Clear();
+                session.NackCount = 0;
+                session.LastNackTicks = 0;
+            }
+
+            if (!session.Frames.TryGetValue(header.FrameNo, out var frame))
+            {
+                frame = new VideoReassembly.FrameState(header.TotalFragments);
+                session.Frames[header.FrameNo] = frame;
+            }
+
+            frame.Shards[header.FragmentIndex] = shard;
+            frame.Width = header.Width;
+            frame.Height = header.Height;
+
+            if (RdVideoFec.TryAssemble(frame.Shards, out var payload, out var missing))
+            {
+                session.Frames.Remove(header.FrameNo);
+                return payload;
+            }
+
+            // 仅对最新帧请求重传，避免为已经过期的画面浪费带宽。
+            var now = Environment.TickCount64;
+            if (missing.Count > 0 && missing.Count <= RdVideoStream.MaxNackIndices
+                && session.NackCount < 3 && now - session.LastNackTicks >= 30)
+            {
+                session.NackCount++;
+                session.LastNackTicks = now;
+                var nack = RdVideoNack.Encode(header.FrameNo, missing);
+                var packet = RdFrame.EncodePacket(RdMessageTypes.Nack, header.SessionId,
+                    header.FrameNo, 1, 0, nack, 0, 0, auth.Nonce, auth.Key);
+                try
+                {
+                    await _udp.SendAsync(packet, senderEndPoint, cancellationToken).ConfigureAwait(false);
+                }
+                catch (SocketException)
+                {
+                    // 重传请求失败不影响主流程。
+                }
+            }
+
+            return null;
+        }
+        finally
+        {
+            _pendingLock.Release();
+        }
+    }
+
     private void WarnAuthOnce(string message)
     {
         var now = Environment.TickCount64;
@@ -306,6 +401,23 @@ public sealed class RdUdpReceiver : IAsyncDisposable
 
         public int Received { get; set; }
     }
+
+    private sealed class VideoReassembly
+    {
+        public Dictionary<ushort, FrameState> Frames { get; } = new();
+        public bool HasFrame { get; set; }
+        public ushort LastFrameNo { get; set; }
+        public int NackCount { get; set; }
+        public long LastNackTicks { get; set; }
+
+        public sealed class FrameState(ushort totalFragments)
+        {
+            public Dictionary<ushort, byte[]> Shards { get; } = new();
+            public ushort TotalFragments { get; } = totalFragments;
+            public int Width { get; set; }
+            public int Height { get; set; }
+        }
+    }
 }
 
 /// <summary>画面通道的窗口统计：完整帧数、丢失帧数、接收字节数与窗口时长。</summary>
@@ -322,7 +434,14 @@ public sealed class RdUdpSender : IAsyncDisposable
     private readonly byte[] _nonce;
     private readonly byte[] _key;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly CancellationTokenSource _cts = new();
+    private readonly object _cacheLock = new();
+    private readonly List<byte[]> _videoShards = new();
+    private Task? _nackLoop;
     private ushort _frameNo;
+    private ushort _videoFrameNo;
+    private ushort _cachedSessionId;
+    private int _nackCount;
 
     public RdUdpSender(IPEndPoint masterEndPoint, byte[] nonce, byte[] key)
     {
@@ -330,6 +449,14 @@ public sealed class RdUdpSender : IAsyncDisposable
         _nonce = nonce;
         _key = key;
         _udp = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = false };
+        try
+        {
+            _udp.Client.ReceiveBufferSize = RdFrame.MinReceiveBufferSize;
+        }
+        catch (SocketException)
+        {
+            // 忽略。
+        }
     }
 
     /// <summary>发送一帧画面（内部自动分片）。</summary>
@@ -361,10 +488,148 @@ public sealed class RdUdpSender : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync()
+    /// <summary>发送一帧 H.264 视频流（MTU 分片 + XOR FEC + NACK 重传缓存）。</summary>
+    public async Task SendVideoFrameAsync(ushort sessionId, ushort frameNo, byte[] payload,
+        int width, int height, CancellationToken cancellationToken)
     {
+        if (payload.Length == 0)
+        {
+            return;
+        }
+
+        var shards = RdVideoFec.Split(payload, out _);
+        var packets = new List<byte[]>(shards.Count);
+        for (var i = 0; i < shards.Count; i++)
+        {
+            packets.Add(RdFrame.EncodePacket(RdMessageTypes.ScreenFrame, sessionId, frameNo,
+                (ushort)shards.Count, (ushort)i, shards[i], width, height,
+                _nonce, _key, RdScreenFrameCodec.FormatH264));
+        }
+
+        lock (_cacheLock)
+        {
+            _cachedSessionId = sessionId;
+            _videoFrameNo = frameNo;
+            _videoShards.Clear();
+            _videoShards.AddRange(shards);
+            _nackCount = 0;
+        }
+
+        _nackLoop ??= Task.Run(() => ReceiveNackLoopAsync(_cts.Token), CancellationToken.None);
+
+        await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            foreach (var packet in packets)
+            {
+                await _udp.SendAsync(packet, _masterEndPoint, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    private async Task ReceiveNackLoopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var received = await _udp.ReceiveAsync(cancellationToken).ConfigureAwait(false);
+                if (!RdFrame.TryParse(received.Buffer, out var header) || header.Type != RdMessageTypes.Nack)
+                {
+                    continue;
+                }
+
+                if (!RdFrame.TryDecrypt(received.Buffer.AsSpan(0, RdFrame.HeaderSize + header.PayloadLength
+                        + RdSessionCrypto.TagSize), header, _key, _nonce, out var payload))
+                {
+                    continue;
+                }
+
+                if (!RdVideoNack.TryParse(payload, out var frameNo, out var missing))
+                {
+                    continue;
+                }
+
+                List<byte[]> shards;
+                int nackCount;
+                lock (_cacheLock)
+                {
+                    if (header.SessionId != _cachedSessionId || frameNo != _videoFrameNo
+                        || _nackCount >= RdVideoStream.MaxNackRetransmits)
+                    {
+                        continue;
+                    }
+
+                    _nackCount++;
+                    nackCount = _nackCount;
+                    shards = _videoShards.ToList();
+                }
+
+                await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    foreach (var index in missing)
+                    {
+                        if (index >= shards.Count) continue;
+                        var packet = RdFrame.EncodePacket(RdMessageTypes.ScreenFrame, header.SessionId,
+                            frameNo, (ushort)shards.Count, index, shards[index],
+                            header.Width, header.Height, _nonce, _key, RdScreenFrameCodec.FormatH264);
+                        await _udp.SendAsync(packet, _masterEndPoint, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (SocketException)
+                {
+                    // 重传失败不影响主流程。
+                }
+                finally
+                {
+                    _sendLock.Release();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常停止。
+        }
+        catch (ObjectDisposedException)
+        {
+            // 正常停止。
+        }
+        catch (SocketException)
+        {
+            // 通道异常时停止 NACK 循环，不影响正常推流。
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        if (_nackLoop is not null)
+        {
+            try
+            {
+                await _nackLoop.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 忽略。
+            }
+        }
+
         _udp.Dispose();
         _sendLock.Dispose();
-        return ValueTask.CompletedTask;
+        _cts.Dispose();
     }
 }

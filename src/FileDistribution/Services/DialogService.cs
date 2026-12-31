@@ -108,8 +108,7 @@ public sealed class DialogService : IDialogService
         MessageBoxButton buttons = MessageBoxButton.OK)
     {
         var owner = Application.Current?.MainWindow;
-        return owner is null
-            ? MessageBox.Show(message, title, buttons, icon)
-            : MessageBox.Show(owner, message, title, buttons, icon);
+        var dialog = new NoticeDialog(title, message, icon, buttons == MessageBoxButton.YesNo, owner);
+        return dialog.ShowDialog() == true ? MessageBoxResult.Yes : MessageBoxResult.No;
     }
 }

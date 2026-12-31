@@ -369,7 +369,8 @@ public sealed class MasterServer : IAsyncDisposable
                 RemoteDesktopPort = RemoteDesktopPort,
                 Quality = qualityIndex,
                 RdSessionId = sessionId,
-                RdSessionNonce = Convert.ToBase64String(nonce)
+                RdSessionNonce = Convert.ToBase64String(nonce),
+                RdVideoStream = RdH264Decoder.IsSupported
             }, default, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)

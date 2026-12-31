@@ -35,6 +35,9 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     /// <summary>分块画面合成器：在后台线程维护画布、合并脏块并绘制远端光标。</summary>
     private readonly RdFrameDecoder _decoder = new();
 
+    /// <summary>H.264 视频流解码器：在收到首帧视频流时按需创建。</summary>
+    private RdH264Decoder? _h264Decoder;
+
     /// <summary>解码队列：有界且丢弃最旧帧，保证丢帧时不会积压延迟。</summary>
     private readonly Channel<PendingFrame> _frameQueue = Channel.CreateBounded<PendingFrame>(
         new BoundedChannelOptions(4) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
@@ -420,6 +423,8 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         _decodeTask = null;
         cts?.Dispose();
         _decoder.Dispose();
+        _h264Decoder?.Dispose();
+        _h264Decoder = null;
     }
 
     /// <summary>收到一帧画面：只入队，解码/合成/光标绘制全部在后台线程完成。</summary>
@@ -441,7 +446,17 @@ public sealed class RemoteDesktopViewModel : ObservableObject
             while (!cancellationToken.IsCancellationRequested)
             {
                 var item = await _frameQueue.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                using var snapshot = _decoder.Decode(item.Payload, out var bytes);
+                Bitmap? snapshot;
+                long bytes;
+                if (item.Payload.Length > 0 && item.Payload[0] == RdScreenFrameCodec.FormatH264)
+                {
+                    snapshot = DecodeVideoFrame(item.Payload, out bytes);
+                }
+                else
+                {
+                    snapshot = _decoder.Decode(item.Payload, out bytes);
+                }
+
                 if (snapshot is null)
                 {
                     continue;
@@ -484,6 +499,55 @@ public sealed class RemoteDesktopViewModel : ObservableObject
         catch (ChannelClosedException)
         {
             // 正常停止。
+        }
+    }
+
+    /// <summary>解码 H.264 视频帧，裁掉宏块对齐填充并绘制远端光标。</summary>
+    private Bitmap? DecodeVideoFrame(byte[] payload, out long bytes)
+    {
+        bytes = payload.Length;
+        if (!RdVideoFrameCodec.TryParse(payload, out var video) || video is null)
+        {
+            return null;
+        }
+
+        _h264Decoder ??= RdH264Decoder.IsSupported
+            ? new RdH264Decoder()
+            : null;
+        if (_h264Decoder is null)
+        {
+            return null;
+        }
+
+        using var raw = _h264Decoder.Decode(video.Bitstream);
+        if (raw is null || raw.Width < video.Width || raw.Height < video.Height)
+        {
+            return null;
+        }
+
+        var display = new Bitmap(Math.Max(1, video.Width), Math.Max(1, video.Height),
+            System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        try
+        {
+            using (var graphics = System.Drawing.Graphics.FromImage(display))
+            {
+                graphics.DrawImage(raw, new System.Drawing.Rectangle(0, 0, display.Width, display.Height),
+                    new System.Drawing.Rectangle(0, 0, display.Width, display.Height),
+                    System.Drawing.GraphicsUnit.Pixel);
+                if (video.HasCursor)
+                {
+                    var x = video.CursorX / 65535.0f * display.Width;
+                    var y = video.CursorY / 65535.0f * display.Height;
+                    RdFrameDecoder.DrawCursor(graphics, x, y);
+                }
+            }
+
+            return display;
+        }
+        catch
+        {
+            display.Dispose();
+            return null;
         }
     }
 

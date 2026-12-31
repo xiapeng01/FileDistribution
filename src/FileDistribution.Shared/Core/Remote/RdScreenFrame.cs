@@ -28,6 +28,9 @@ public static class RdScreenFrameCodec
 {
     public const byte FormatLegacyJpeg = 1;
     public const byte FormatTiled = 2;
+
+    /// <summary>H.264 视频流负载（格式见 RdVideoStream）。</summary>
+    public const byte FormatH264 = 3;
     public const int HeaderLength = 18;
     public const ushort CursorAbsent = ushort.MaxValue;
 
@@ -259,7 +262,7 @@ public sealed class RdFrameDecoder : IDisposable
     }
 
     /// <summary>绘制带白边黑轮廓的标准鼠标箭头。</summary>
-    private static void DrawCursor(Graphics graphics, float x, float y)
+    public static void DrawCursor(Graphics graphics, float x, float y)
     {
         PointF[] arrow =
         [

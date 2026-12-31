@@ -229,6 +229,12 @@ public sealed class Envelope
     public string? RdSessionNonce { get; set; }
 
     /// <summary>
+    /// 是否启用 H.264 视频流（主站 → 从站，随 rdOpen 下发）。
+    /// 主站具备 H.264 解码能力、从站具备编码能力时优先使用视频流；否则回退分块 JPEG。
+    /// </summary>
+    public bool RdVideoStream { get; set; }
+
+    /// <summary>
     /// 剪贴板同步开关（主站 → 从站，走 clipSyncMode 消息）。
     ///
     /// 单独用字段而不是复用 Accepted：Accepted 在握手应答里表示"是否接受连接"，

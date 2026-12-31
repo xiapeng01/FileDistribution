@@ -88,8 +88,8 @@ public partial class MasterView : UserControl
         var menu = sender as ContextMenu ?? owner?.ContextMenu;
         if (menu is null || DataContext is not MasterViewModel viewModel)
         {
-            MessageBox.Show("无法打开从站菜单：页面数据上下文不可用。", "操作失败",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
+            NoticeDialog.Show("操作失败", "无法打开从站菜单：页面数据上下文不可用。",
+                MessageBoxImage.Warning, Window.GetWindow(this));
             return;
         }
 
@@ -146,7 +146,7 @@ public partial class MasterView : UserControl
         }
         else
         {
-            MessageBox.Show(message, "操作失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            NoticeDialog.Show("操作失败", message, MessageBoxImage.Warning, Window.GetWindow(this));
         }
     }
 

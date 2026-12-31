@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Protocol;
+using FileDistribution.Core.Remote;
 using FileDistribution.Core.Slave;
 using FileDistribution.Services;
 using FileDistribution.Update;
@@ -70,6 +71,11 @@ static class Program
             await Run("rd_screen_frame_tiled_codec", RdScreenFrameTiledCodec);
             await Run("rd_frame_decoder_delta_and_cursor", RdFrameDecoderDeltaAndCursor);
             await Run("rd_udp_receiver_auth", RdUdpReceiverAuth);
+            await Run("rd_video_h264_roundtrip", RdVideoH264Roundtrip);
+            await Run("rd_video_fec_split_recover", RdVideoFecSplitRecover);
+            await Run("rd_video_nack_auth", RdVideoNackAuth);
+            await Run("rd_video_udp_stream_end_to_end", RdVideoUdpStreamEndToEnd);
+            await Run("rd_video_nack_retransmit", RdVideoNackRetransmit);
             await Run("update_config_not_overwritten", UpdateConfigNotOverwritten);
             await Run("update_zip_upgrade_chain", UpdateZipUpgradeChain);
             await Run("update_helper_upgrade_chain", UpdateHelperUpgradeChain);
@@ -843,6 +849,228 @@ static class Program
         receiver.FrameReceived += (_, _, _, _) => afterUnregister.TrySetResult(true);
         await client.SendAsync(good, endpoint);
         Assert(!await OccurredAsync(afterUnregister.Task, 300), "已注销会话的帧必须被忽略");
+    }
+
+    static Task RdVideoH264Roundtrip()
+    {
+        var diag = FileDistribution.Core.Remote.RdMf.DiagnoseH264();
+        Console.WriteLine("      [诊断] " + diag);
+        if (!diag.StartsWith("OK", StringComparison.Ordinal))
+        {
+            return Task.CompletedTask;
+        }
+
+        using var encoder = new FileDistribution.Core.Remote.RdH264Encoder(320, 180, 15, 1_500_000);
+        using var decoder = new FileDistribution.Core.Remote.RdH264Decoder();
+        using var bitmap = new System.Drawing.Bitmap(320, 180, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        var streams = new List<byte[]>();
+
+        for (var i = 0; i < 10; i++)
+        {
+            using (var g = System.Drawing.Graphics.FromImage(bitmap))
+            {
+                g.Clear(i % 2 == 0 ? System.Drawing.Color.CornflowerBlue : System.Drawing.Color.SeaGreen);
+                using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
+                g.FillRectangle(brush, i * 20, 20, 40, 40);
+            }
+
+            if (!encoder.Encode(bitmap, i == 0 || i == 5, out var nal, out var isKey) || nal.Length == 0)
+            {
+                continue; // 编码器可能缓存 1–2 帧做码率控制
+            }
+
+            Assert(nal.Length >= 4 && ((nal[0] == 0 && nal[1] == 0 && nal[2] == 0 && nal[3] == 1)
+                                       || (nal[0] == 0 && nal[1] == 0 && nal[2] == 1)),
+                "H.264 输出应为 Annex-B 起始码格式");
+            streams.Add(nal);
+        }
+
+        Console.WriteLine($"      [诊断] 编码完成 {streams.Count} 帧");
+        Assert(streams.Count >= 4, $"H.264 编码帧数不足：{streams.Count}");
+
+        var decoded = 0;
+        foreach (var nal in streams)
+        {
+            using var frame = decoder.Decode(nal);
+            if (frame is null) continue;
+            AssertEqual(320, frame.Width, "解码画面宽");
+            AssertEqual(192, frame.Height, "解码画面高（H.264 宏块对齐）");
+            decoded++;
+        }
+
+        Assert(decoded >= 3, $"H.264 解码帧数不足：{decoded}/{streams.Count}");
+        Console.WriteLine($"      [诊断] 编码 {streams.Count} 帧，解码 {decoded} 帧，首帧 {streams[0].Length} 字节");
+        return Task.CompletedTask;
+    }
+
+    static Task RdVideoFecSplitRecover()
+    {
+        var nal = new byte[RdVideoStream.ChunkSize * RdVideoStream.DataShardsPerGroup * 2 + 137];
+        new Random(42).NextBytes(nal);
+        var payload = FileDistribution.Core.Remote.RdVideoFrameCodec.Encode(
+            nal, 1920, 1080, true, 1234, 5678);
+        var shards = FileDistribution.Core.Remote.RdVideoFec.Split(payload, out var dataCount);
+        Assert(dataCount > RdVideoStream.DataShardsPerGroup, "视频帧应拆成多个 FEC 组");
+
+        // 每组的第 1 个数据分片丢失，用组内 XOR 校验片恢复。
+        var received = new Dictionary<ushort, byte[]>();
+        for (var i = 0; i < shards.Count; i++)
+        {
+            if (i % (RdVideoStream.DataShardsPerGroup + 1) == 1) continue;
+            received[(ushort)i] = shards[i];
+        }
+
+        Assert(FileDistribution.Core.Remote.RdVideoFec.TryAssemble(received, out var recovered, out var missing),
+            $"XOR FEC 应恢复每组 1 个丢失分片，缺失：{string.Join(',', missing)}");
+        Assert(recovered.SequenceEqual(payload), "FEC 恢复后的视频负载必须与原始负载一致");
+        Assert(FileDistribution.Core.Remote.RdVideoFrameCodec.TryParse(recovered, out var frame) && frame is not null,
+            "恢复后的视频负载应可解析");
+        AssertEqual(true, frame!.IsKeyFrame, "关键帧标志");
+        AssertEqual(1920, frame.Width, "画面宽度");
+        AssertEqual(1080, frame.Height, "画面高度");
+        AssertEqual(1234, frame.CursorX, "光标 X");
+        AssertEqual(5678, frame.CursorY, "光标 Y");
+        Assert(frame.Bitstream.SequenceEqual(nal), "H.264 字节流必须一致");
+
+        // 同一组丢失 2 个分片时 FEC 无法恢复，应给出 NACK 请求序号。
+        var damaged = new Dictionary<ushort, byte[]>();
+        for (var i = 0; i < shards.Count; i++)
+        {
+            if (i == 0 || i == 1) continue;
+            damaged[(ushort)i] = shards[i];
+        }
+
+        Assert(!FileDistribution.Core.Remote.RdVideoFec.TryAssemble(damaged, out _, out missing)
+               && missing.Contains(0) && missing.Contains(1),
+            "同组丢失 2 个分片时必须报告 NACK 序号");
+        return Task.CompletedTask;
+    }
+
+    static Task RdVideoNackAuth()
+    {
+        var nonce = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        var key = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("test-key", nonce);
+        var nack = FileDistribution.Core.Remote.RdVideoNack.Encode(77, [0, 3, 12]);
+        Assert(FileDistribution.Core.Remote.RdVideoNack.TryParse(nack, out var frameNo, out var missing),
+            "NACK 负载应可解析");
+        AssertEqual((ushort)77, frameNo, "NACK 帧号");
+        Assert(missing.SequenceEqual(new ushort[] { 0, 3, 12 }), "NACK 分片序号");
+
+        var packet = FileDistribution.Core.Remote.RdFrame.EncodePacket(
+            FileDistribution.Core.Remote.RdMessageTypes.Nack, 5, frameNo, 1, 0,
+            nack, 0, 0, nonce, key);
+        Assert(FileDistribution.Core.Remote.RdFrame.TryParse(packet, out var header)
+               && header.Type == FileDistribution.Core.Remote.RdMessageTypes.Nack,
+            "NACK 数据报应可解析");
+        Assert(FileDistribution.Core.Remote.RdFrame.TryDecrypt(packet, header, key, nonce, out var plain)
+               && plain.SequenceEqual(nack), "NACK 数据报应通过 AES-GCM 认证解密");
+
+        var wrong = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("other-key", nonce);
+        Assert(!FileDistribution.Core.Remote.RdFrame.TryDecrypt(packet, header, wrong, nonce, out _),
+            "错误密钥不得通过 NACK 认证");
+        return Task.CompletedTask;
+    }
+
+    static async Task RdVideoUdpStreamEndToEnd()
+    {
+        var nonce = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        var key = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("stream-key", nonce);
+        await using var receiver = new FileDistribution.Core.Remote.RdUdpReceiver(0);
+        await using var sender = new FileDistribution.Core.Remote.RdUdpSender(
+            new IPEndPoint(IPAddress.Loopback, receiver.Port), nonce, key);
+        receiver.RegisterSession(11, key, nonce, IPAddress.Loopback);
+        receiver.Start();
+
+        var received = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.FrameReceived += (sessionId, w, h, payload) =>
+        {
+            if (sessionId == 11) received.TrySetResult(payload);
+        };
+
+        var nal = new byte[RdVideoStream.ChunkSize * 4 + 55];
+        new Random(7).NextBytes(nal);
+        var payload = FileDistribution.Core.Remote.RdVideoFrameCodec.Encode(nal, 640, 360, true, 100, 200);
+        await sender.SendVideoFrameAsync(11, 1, payload, 640, 360, CancellationToken.None);
+        var got = await received.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (!got.SequenceEqual(payload))
+        {
+            var firstDiff = 0;
+            while (firstDiff < Math.Min(got.Length, payload.Length) && got[firstDiff] == payload[firstDiff]) firstDiff++;
+            Console.WriteLine($"      [诊断] 长度 got={got.Length} expect={payload.Length} 首个差异={firstDiff}");
+        }
+        Assert(got.SequenceEqual(payload), "UDP 视频流端到端重组结果必须一致");
+        Assert(FileDistribution.Core.Remote.RdVideoFrameCodec.TryParse(got, out var frame) && frame is not null,
+            "UDP 视频帧应可解析");
+        Assert(frame!.Bitstream.SequenceEqual(nal), "UDP 视频流 H.264 内容必须一致");
+        receiver.UnregisterSession(11);
+    }
+
+    static async Task RdVideoNackRetransmit()
+    {
+        var nonce = FileDistribution.Core.Remote.RdSessionCrypto.NewNonce();
+        var key = FileDistribution.Core.Remote.RdSessionCrypto.DeriveKey("nack-key", nonce);
+        await using var receiver = new FileDistribution.Core.Remote.RdUdpReceiver(0);
+        receiver.RegisterSession(21, key, nonce, IPAddress.Loopback);
+        receiver.Start();
+
+        using var proxy = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var senderEndPoint = (IPEndPoint?)null;
+        var masterEndPoint = new IPEndPoint(IPAddress.Loopback, receiver.Port);
+        using var proxyCts = new CancellationTokenSource();
+        var proxyTask = Task.Run(async () =>
+        {
+            while (!proxyCts.IsCancellationRequested)
+            {
+                try
+                {
+                    var pkt = await proxy.ReceiveAsync(proxyCts.Token);
+                    if (pkt.RemoteEndPoint.Equals(masterEndPoint))
+                    {
+                        if (senderEndPoint is not null)
+                        {
+                            await proxy.SendAsync(pkt.Buffer, senderEndPoint, proxyCts.Token);
+                        }
+                        continue;
+                    }
+
+                    senderEndPoint = pkt.RemoteEndPoint;
+                    if (FileDistribution.Core.Remote.RdFrame.TryParse(pkt.Buffer, out var header)
+                        && header.Type == FileDistribution.Core.Remote.RdMessageTypes.ScreenFrame
+                        && header.FragmentIndex == 1)
+                    {
+                        continue; // 模拟第一个 FEC 组丢失 1 个数据分片，应触发 NACK 重传。
+                    }
+
+                    await proxy.SendAsync(pkt.Buffer, masterEndPoint, proxyCts.Token);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (SocketException) { break; }
+            }
+        });
+
+        await using var sender = new FileDistribution.Core.Remote.RdUdpSender(
+            new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)proxy.Client.LocalEndPoint!).Port), nonce, key);
+        var received = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.FrameReceived += (sessionId, _, _, payload) =>
+        {
+            if (sessionId == 21) received.TrySetResult(payload);
+        };
+
+        var nal = new byte[RdVideoStream.ChunkSize * 3 + 77];
+        new Random(11).NextBytes(nal);
+        var payload = FileDistribution.Core.Remote.RdVideoFrameCodec.Encode(nal, 800, 450, true);
+        await sender.SendVideoFrameAsync(21, 1, payload, 800, 450, CancellationToken.None);
+        try
+        {
+            var got = await received.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            Assert(got.SequenceEqual(payload), "NACK 重传后 UDP 视频帧应完整恢复");
+        }
+        finally
+        {
+            proxyCts.Cancel();
+            try { await proxyTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
+            receiver.UnregisterSession(21);
+        }
     }
 
     /// <summary>等待指定时间内信号是否出现；超时返回 false。</summary>

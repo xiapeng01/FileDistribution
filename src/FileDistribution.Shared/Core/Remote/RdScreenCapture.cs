@@ -89,39 +89,10 @@ public sealed class RdScreenCapture : IDisposable
 
             try
             {
-                var bounds = GetVirtualScreenBounds();
-                if (bounds.Width <= 0 || bounds.Height <= 0)
+                if (!CaptureSource(preset, out var bounds, out var source, out var cursorX, out var cursorY))
                 {
                     return null;
                 }
-
-                // 复用位图：只在分辨率或缩放档位变化时重建，避免每帧分配数 MB 位图。
-                EnsureBitmap(ref _full, bounds.Width, bounds.Height);
-                using (var graphics = Graphics.FromImage(_full!))
-                {
-                    graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                }
-
-                var targetWidth = Math.Max(1, (int)Math.Round(bounds.Width * preset.Scale));
-                var targetHeight = Math.Max(1, (int)Math.Round(bounds.Height * preset.Scale));
-                Bitmap source;
-                if (targetWidth == bounds.Width && targetHeight == bounds.Height)
-                {
-                    source = _full!;
-                }
-                else
-                {
-                    EnsureBitmap(ref _scaled, targetWidth, targetHeight);
-                    using var graphics = Graphics.FromImage(_scaled!);
-                    // Bilinear 在 0.5 缩放下与 HighQualityBilinear 肉眼差异很小，但快得多。
-                    graphics.InterpolationMode = InterpolationMode.Bilinear;
-                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
-                    graphics.DrawImage(_full!, new Rectangle(0, 0, targetWidth, targetHeight));
-                    source = _scaled!;
-                }
-
-                ReadPixels(source);
-                var (cursorX, cursorY) = GetNormalizedCursor(bounds);
                 var cursorChanged = cursorX != _lastCursorX || cursorY != _lastCursorY;
                 var now = Environment.TickCount64;
                 var keyFrame = !_hasPrevious
@@ -179,6 +150,131 @@ public sealed class RdScreenCapture : IDisposable
                 return null;
             }
         }
+    }
+
+    /// <summary>抓取桌面并按档位缩放，填充像素缓冲与光标归一化坐标。</summary>
+    private bool CaptureSource(RdQualityPreset preset, out Rectangle bounds, out Bitmap source,
+        out double cursorX, out double cursorY)
+    {
+        bounds = default;
+        source = null!;
+        cursorX = -1;
+        cursorY = -1;
+
+        bounds = GetVirtualScreenBounds();
+        if (bounds.Width <= 0 || bounds.Height <= 0)
+        {
+            return false;
+        }
+
+        // 复用位图：只在分辨率或缩放档位变化时重建，避免每帧分配数 MB 位图。
+        EnsureBitmap(ref _full, bounds.Width, bounds.Height);
+        using (var graphics = Graphics.FromImage(_full!))
+        {
+            graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+        }
+
+        var targetWidth = Math.Max(1, (int)Math.Round(bounds.Width * preset.Scale));
+        var targetHeight = Math.Max(1, (int)Math.Round(bounds.Height * preset.Scale));
+        if (targetWidth == bounds.Width && targetHeight == bounds.Height)
+        {
+            source = _full!;
+        }
+        else
+        {
+            EnsureBitmap(ref _scaled, targetWidth, targetHeight);
+            using var graphics = Graphics.FromImage(_scaled!);
+            // Bilinear 在 0.5 缩放下与 HighQualityBilinear 肉眼差异很小，但快得多。
+            graphics.InterpolationMode = InterpolationMode.Bilinear;
+            graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            graphics.DrawImage(_full!, new Rectangle(0, 0, targetWidth, targetHeight));
+            source = _scaled!;
+        }
+
+        ReadPixels(source);
+        (cursorX, cursorY) = GetNormalizedCursor(bounds);
+        return true;
+    }
+
+    private long _lastVideoSentTicks;
+    private RdQualityPreset? _lastVideoPreset;
+    private bool _hasVideoPrevious;
+
+    /// <summary>
+    /// 抓取一帧并编码为 H.264 视频流（FormatH264）。
+    /// 视频编码由 H.264 自身做帧间预测，因此每帧都送编码器，不再做分块脏检测。
+    /// </summary>
+    public RdCapturedFrame? CaptureVideo(RdQualityPreset preset, RdH264Encoder encoder)
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (!CaptureSource(preset, out var bounds, out var source, out var cursorX, out var cursorY))
+                {
+                    return null;
+                }
+
+                var now = Environment.TickCount64;
+                var keyFrame = !_hasVideoPrevious
+                               || now - _lastVideoSentTicks >= ForceKeyFrameMs
+                               || _lastVideoPreset != preset
+                               || _lastBounds != bounds;
+                var cursorChanged = cursorX != _lastCursorX || cursorY != _lastCursorY;
+
+                // 画面和光标都没有变化：跳过编码与发送，节省 CPU 与带宽。
+                if (!keyFrame && !cursorChanged && _currentPixels is not null && _previousPixels is not null
+                    && !HasAnyPixelChanged(source.Width, source.Height))
+                {
+                    return null;
+                }
+
+                if (!encoder.Encode(source, keyFrame, out var nal, out var isKey))
+                {
+                    return null;
+                }
+
+                var normX = cursorX < 0 ? ushort.MaxValue : (ushort)Math.Round(cursorX * 65535);
+                var normY = cursorY < 0 ? ushort.MaxValue : (ushort)Math.Round(cursorY * 65535);
+                var payload = RdVideoFrameCodec.Encode(nal, source.Width, source.Height, isKey, normX, normY);
+                (_currentPixels, _previousPixels) = (_previousPixels, _currentPixels);
+                _hasPrevious = true;
+                _hasVideoPrevious = true;
+                _lastPreset = preset;
+                _lastVideoPreset = preset;
+                _lastBounds = bounds;
+                _lastSentTicks = now;
+                _lastVideoSentTicks = now;
+                _lastCursorX = cursorX;
+                _lastCursorY = cursorY;
+                return new RdCapturedFrame(payload, source.Width, source.Height,
+                    RdScreenFrameCodec.FormatH264, 0);
+            }
+            catch (Exception ex) when (ex is ExternalException or ArgumentException or OutOfMemoryException)
+            {
+                return null;
+            }
+        }
+    }
+
+    private bool HasAnyPixelChanged(int width, int height)
+    {
+        var rowBytes = width * 4;
+        for (var y = 0; y < height; y++)
+        {
+            var offset = y * _stride;
+            if (!_currentPixels!.AsSpan(offset, rowBytes).SequenceEqual(_previousPixels!.AsSpan(offset, rowBytes)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>确保位图存在且尺寸匹配；统一使用 32bppRgb，便于 LockBits 逐块像素比对。</summary>

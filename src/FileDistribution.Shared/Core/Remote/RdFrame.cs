@@ -7,31 +7,36 @@ public static class RdMessageTypes
 {
     /// <summary>画面帧（从站 → 主站）。</summary>
     public const byte ScreenFrame = 1;
+
+    /// <summary>丢包重传请求（主站 → 从站）。</summary>
+    public const byte Nack = 2;
 }
 
 /// <summary>远程桌面画质预设：压缩率与帧率直接决定带宽占用。</summary>
-public sealed record RdQualityPreset(string Name, int Quality, double Scale, int Fps)
+public sealed record RdQualityPreset(string Name, int Quality, double Scale, int Fps, uint BitrateBps = 0)
 {
     /// <summary>
     /// 预设档位。Scale 为画面缩放比例（0.5 表示半分辨率），
     /// 缩放比压缩质量更有效地降低带宽——实测同样 1080p 下 50% 缩放体积约为全尺寸的四分之一。
+    /// BitrateBps 为 H.264 视频流的目标码率（0 表示按画质自动估算）。
     /// </summary>
     public static readonly IReadOnlyList<RdQualityPreset> Presets =
     [
-        new("极低", 30, 0.50, 5),
-        new("低", 50, 0.50, 10),
-        new("标准", 75, 1.00, 15),
-        new("高", 90, 1.00, 25)
+        new("极低", 30, 0.50, 5, 400_000),
+        new("低", 50, 0.50, 10, 1_200_000),
+        new("标准", 75, 1.00, 15, 3_000_000),
+        new("高", 90, 1.00, 25, 6_000_000),
+        new("原画", 100, 1.00, 30, 20_000_000)
     ];
 
     /// <summary>默认档位（低：约 2.4 MB/s，局域网与一般广域网都够用）。</summary>
     public static RdQualityPreset Default { get; } = Presets[1];
 
     /// <summary>自动档位序号：自动(画质优先)。</summary>
-    public const int AutoQualityFirst = 4;
+    public const int AutoQualityFirst = 5;
 
     /// <summary>自动档位序号：自动(帧率优先)。</summary>
-    public const int AutoFrameRateFirst = 5;
+    public const int AutoFrameRateFirst = 6;
 
     /// <summary>下拉框的全部选项：4 个固定档 + 2 个自动档。</summary>
     public static readonly IReadOnlyList<string> Names =
@@ -54,7 +59,18 @@ public sealed record RdQualityPreset(string Name, int Quality, double Scale, int
     /// 压缩率直接对应 JPEG 编码质量——数值越低画面越糊、体积越小。
     /// </summary>
     public static RdQualityPreset Custom(int quality, double scale, int fps)
-        => new("自定义", Math.Clamp(quality, 1, 100), Math.Clamp(scale, 0.1, 1.0), Math.Clamp(fps, 1, 60));
+    {
+        var q = Math.Clamp(quality, 1, 100);
+        var s = Math.Clamp(scale, 0.1, 1.0);
+        var f = Math.Clamp(fps, 1, 60);
+        // 按分辨率、帧率与压缩质量估算 H.264 目标码率（1080p25 高质量约 6 Mbps）。
+        var pixels = 1920.0 * 1080.0 * s * s;
+        var bitrate = (uint)Math.Clamp(pixels * f / 9.0 * (q / 100.0) * (q / 100.0), 200_000, 40_000_000);
+        return new RdQualityPreset("自定义", q, s, f, bitrate);
+    }
+
+    /// <summary>当前档位对应的 H.264 目标码率（bps）。</summary>
+    public uint GetBitrateBps() => BitrateBps > 0 ? BitrateBps : Custom(Quality, Scale, Fps).BitrateBps;
 
     /// <summary>档位序号：预设返回其下标，自定义返回 -1。</summary>
     public int PresetIndex
@@ -129,19 +145,28 @@ public static class RdFrame
             var slice = length == 0
                 ? []
                 : payload.AsSpan(offset, length).ToArray();
-            var packetFormat = format == RdScreenFrameCodec.FormatTiled
-                ? RdScreenFrameCodec.FormatTiled
-                : RdScreenFrameCodec.FormatLegacyJpeg;
-            var header = BuildHeader(RdMessageTypes.ScreenFrame, sessionId, frameNo, (ushort)total,
-                (ushort)i, length, width, height, nonce, packetFormat);
-            var encrypted = RdSessionCrypto.Encrypt(slice, header, key, nonce, frameNo, (ushort)i);
-            var packet = new byte[header.Length + encrypted.Length];
-            Buffer.BlockCopy(header, 0, packet, 0, header.Length);
-            Buffer.BlockCopy(encrypted, 0, packet, header.Length, encrypted.Length);
-            packets.Add(packet);
+            packets.Add(EncodePacket(RdMessageTypes.ScreenFrame, sessionId, frameNo,
+                (ushort)total, (ushort)i, slice, width, height, nonce, key, format));
         }
 
         return packets;
+    }
+
+    /// <summary>编码单个已分片的数据报（供视频流 MTU 分片、FEC 校验片与 NACK 使用）。</summary>
+    public static byte[] EncodePacket(byte type, ushort sessionId, ushort frameNo,
+        ushort totalFragments, ushort fragmentIndex, byte[] payload,
+        int width, int height, byte[] nonce, byte[] key, byte format = RdScreenFrameCodec.FormatLegacyJpeg)
+    {
+        var packetFormat = format is RdScreenFrameCodec.FormatTiled or RdScreenFrameCodec.FormatH264
+            ? format
+            : RdScreenFrameCodec.FormatLegacyJpeg;
+        var header = BuildHeader(type, sessionId, frameNo, totalFragments,
+            fragmentIndex, payload.Length, width, height, nonce, packetFormat);
+        var encrypted = RdSessionCrypto.Encrypt(payload, header, key, nonce, frameNo, fragmentIndex);
+        var packet = new byte[header.Length + encrypted.Length];
+        Buffer.BlockCopy(header, 0, packet, 0, header.Length);
+        Buffer.BlockCopy(encrypted, 0, packet, header.Length, encrypted.Length);
+        return packet;
     }
 
     private static byte[] BuildHeader(byte type, ushort sessionId, ushort frameNo, ushort totalFragments,
@@ -171,7 +196,7 @@ public static class RdFrame
         }
 
         var type = packet[0];
-        if (type != RdMessageTypes.ScreenFrame)
+        if (type != RdMessageTypes.ScreenFrame && type != RdMessageTypes.Nack)
         {
             return false;
         }
@@ -195,7 +220,7 @@ public static class RdFrame
         }
 
         var nonce = packet[16..24].ToArray();
-        header = new RdFrameHeader(type, sessionId, frameNo, total, index, length, width, height, nonce);
+        header = new RdFrameHeader(type, sessionId, frameNo, total, index, length, width, height, nonce, packet[11]);
         return true;
     }
 
@@ -224,4 +249,5 @@ public readonly record struct RdFrameHeader(
     int PayloadLength,
     int Width,
     int Height,
-    byte[] Nonce);
+    byte[] Nonce,
+    byte Format = RdScreenFrameCodec.FormatLegacyJpeg);

@@ -56,6 +56,9 @@ public sealed class SlaveAgent : IAsyncDisposable
     /// <summary>桌面画面采集器。</summary>
     private readonly RdScreenCapture _rdCapture = new();
 
+    /// <summary>H.264 视频流编码器（仅当主站支持解码且本机支持编码时创建）。</summary>
+    private RdH264Encoder? _rdVideoEncoder;
+
     /// <summary>当前的远程桌面画质档位。</summary>
     private RdQualityPreset _rdQuality = RdQualityPreset.Default;
 
@@ -646,6 +649,10 @@ public sealed class SlaveAgent : IAsyncDisposable
         _rdSender = sender;
         _rdCts = cts;
 
+        // 主站支持 H.264 解码且本端支持编码时优先走视频流；否则回退分块 JPEG。
+        var useVideo = message.RdVideoStream && RdH264Encoder.IsSupported;
+        var videoFrameNo = (ushort)0;
+
         // 固定档位沿用预设帧率；自动档位每帧按当前探测到的档位取目标间隔。
         var fixedInterval = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / Math.Max(1, _rdQuality.Fps));
         var frameClock = Stopwatch.StartNew();
@@ -663,7 +670,24 @@ public sealed class SlaveAgent : IAsyncDisposable
                         ? TimeSpan.FromMilliseconds(quality.TargetIntervalMs)
                         : fixedInterval;
                     var captureSw = Stopwatch.StartNew();
-                    var frame = _rdCapture.Capture(preset);
+
+                    if (useVideo)
+                    {
+                        if (_rdVideoEncoder is null)
+                        {
+                            TryCreateVideoEncoder(preset);
+                        }
+
+                        if (_rdVideoEncoder is null)
+                        {
+                            useVideo = false; // 编码器不可用时无缝回退分块 JPEG。
+                            _log.Warn("H.264 视频编码器不可用，远程桌面回退分块 JPEG。");
+                        }
+                    }
+
+                    var frame = useVideo
+                        ? _rdCapture.CaptureVideo(preset, _rdVideoEncoder!)
+                        : _rdCapture.Capture(preset);
                     captureSw.Stop();
                     if (frame is not null)
                     {
@@ -672,8 +696,16 @@ public sealed class SlaveAgent : IAsyncDisposable
                         _rdQuality = preset;
                         try
                         {
-                            await sender.SendFrameAsync(_rdSessionId, frame.Payload, frame.Width, frame.Height,
-                                cts.Token).ConfigureAwait(false);
+                            if (useVideo)
+                            {
+                                await sender.SendVideoFrameAsync(_rdSessionId, unchecked(videoFrameNo++),
+                                    frame.Payload, frame.Width, frame.Height, cts.Token).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await sender.SendFrameAsync(_rdSessionId, frame.Payload, frame.Width, frame.Height,
+                                    cts.Token).ConfigureAwait(false);
+                            }
                         }
                         catch (OperationCanceledException)
                         {
@@ -708,7 +740,27 @@ public sealed class SlaveAgent : IAsyncDisposable
         var qualityText = quality.IsAuto
             ? $"{quality.Mode}（质量 {quality.Current.Quality}，缩放 {quality.Current.Scale:P0}）"
             : $"{quality.Current.Name}，{quality.Current.Fps}fps";
-        _log.Info($"远程桌面推流已启动（会话 {_rdSessionId}，画质 {qualityText} → {masterAddress}:{_masterRdPort}）。");
+        var codecText = useVideo ? "H.264 视频流" : "分块 JPEG";
+        _log.Info($"远程桌面推流已启动（会话 {_rdSessionId}，画质 {qualityText}，{codecText} → {masterAddress}:{_masterRdPort}）。");
+    }
+
+    private void TryCreateVideoEncoder(RdQualityPreset preset)
+    {
+        try
+        {
+            var bounds = RdScreenCapture.GetVirtualScreenBounds();
+            var width = Math.Max(2, (int)Math.Round(bounds.Width * preset.Scale));
+            var height = Math.Max(2, (int)Math.Round(bounds.Height * preset.Scale));
+            // H.264 4:2:0 要求宽高为偶数。
+            width += width & 1;
+            height += height & 1;
+            _rdVideoEncoder = new RdH264Encoder(width, height, Math.Max(1, preset.Fps), preset.GetBitrateBps());
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or System.Runtime.InteropServices.COMException or ArgumentException)
+        {
+            _rdVideoEncoder = null;
+            _log.Warn($"创建 H.264 视频编码器失败：{ex.Message}");
+        }
     }
 
     /// <summary>
@@ -722,10 +774,14 @@ public sealed class SlaveAgent : IAsyncDisposable
     {
         var cts = _rdCts;
         var sender = _rdSender;
+        var task = _rdTask;
+        var encoder = _rdVideoEncoder;
 
         _rdCts = null;
         _rdSender = null;
+        _rdTask = null;
         _rdQualityController = null;
+        _rdVideoEncoder = null;
 
         // 会话号一并作废：此后到达的输入事件属于已关闭的会话，必须丢弃，
         // 否则主站关闭远程桌面后，从站桌面仍会被注入按键与鼠标操作。
@@ -742,7 +798,25 @@ public sealed class SlaveAgent : IAsyncDisposable
 
         try
         {
+            task?.Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        try
+        {
             sender?.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+            // 忽略。
+        }
+
+        try
+        {
+            encoder?.Dispose();
         }
         catch
         {
