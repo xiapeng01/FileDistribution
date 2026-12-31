@@ -38,6 +38,9 @@ public sealed class RemoteDesktopViewModel : ObservableObject
     /// <summary>H.264 视频流解码器：在收到首帧视频流时按需创建。</summary>
     private RdH264Decoder? _h264Decoder;
 
+    /// <summary>视频流连续解码失败次数（用于提示从站回退）。</summary>
+    private int _videoDecodeMiss;
+
     /// <summary>解码队列：有界且丢弃最旧帧，保证丢帧时不会积压延迟。</summary>
     private readonly Channel<PendingFrame> _frameQueue = Channel.CreateBounded<PendingFrame>(
         new BoundedChannelOptions(4) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
@@ -459,8 +462,20 @@ public sealed class RemoteDesktopViewModel : ObservableObject
 
                 if (snapshot is null)
                 {
+                    if (item.Payload.Length > 0 && item.Payload[0] == RdScreenFrameCodec.FormatH264
+                        && ++_videoDecodeMiss == 30)
+                    {
+                        UiDispatcher.Post(() =>
+                        {
+                            StatusText = "视频流解码异常，请等待从站回退分块 JPEG 或重开远程桌面。";
+                        });
+                        _log.Warn($"解码 {_slave.DisplayName} 的 H.264 视频流连续无输出。");
+                    }
+
                     continue;
                 }
+
+                _videoDecodeMiss = 0;
 
                 BitmapSource? bitmap;
                 try

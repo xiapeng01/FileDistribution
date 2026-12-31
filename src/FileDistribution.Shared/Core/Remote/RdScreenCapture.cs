@@ -174,8 +174,11 @@ public sealed class RdScreenCapture : IDisposable
             graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
         }
 
-        var targetWidth = Math.Max(1, (int)Math.Round(bounds.Width * preset.Scale));
-        var targetHeight = Math.Max(1, (int)Math.Round(bounds.Height * preset.Scale));
+        // H.264 4:2:0 要求宽高为偶数：统一向下取偶，保证采集尺寸与视频编码器尺寸一致。
+        var targetWidth = Math.Max(2, (int)Math.Round(bounds.Width * preset.Scale));
+        var targetHeight = Math.Max(2, (int)Math.Round(bounds.Height * preset.Scale));
+        targetWidth -= targetWidth & 1;
+        targetHeight -= targetHeight & 1;
         if (targetWidth == bounds.Width && targetHeight == bounds.Height)
         {
             source = _full!;

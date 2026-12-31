@@ -19,7 +19,6 @@ public sealed class RdH264Encoder : IDisposable
     private readonly uint _maxOutputSize;
     private readonly byte[]? _sequenceHeader;
     private long _timestamp;
-    private bool _sequenceHeaderSent;
     private bool _disposed;
 
     public static bool IsSupported => RdMf.IsH264Supported();
@@ -180,13 +179,11 @@ public sealed class RdH264Encoder : IDisposable
 
             var hasIdr = HasIdrSlice(nal);
             isKeyFrame = forceKeyFrame || hasIdr;
-            bitstream = isKeyFrame && _sequenceHeader is { Length: > 0 } && !_sequenceHeaderSent
+            // 每个关键帧都前置 SPS/PPS：UDP 丢掉首帧后，主站解码器仍能随时从
+            // 任意关键帧完成配置，不至于一直等不到画面。
+            bitstream = isKeyFrame && _sequenceHeader is { Length: > 0 }
                 ? Combine(_sequenceHeader, nal)
                 : nal;
-            if (isKeyFrame && _sequenceHeader is { Length: > 0 })
-            {
-                _sequenceHeaderSent = true;
-            }
 
             return true;
         }

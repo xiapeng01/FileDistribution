@@ -731,6 +731,13 @@ public sealed class RdH264Decoder : IDisposable
     {
         var header = ExtractSequenceHeader(nalData);
         var (width, height) = ParseSpsSize(header);
+        if (header is null || width <= 0 || height <= 0)
+        {
+            // 这一帧不带 SPS/PPS（首帧在 UDP 中丢失）：保持未配置状态，
+            // 等下一个带 SPS/PPS 的关键帧再完成配置。
+            return;
+        }
+
         _width = width;
         _height = height;
         var input = RdMf.CreateType(RdMf.MfVideoFormatH264, width, height, 15, 0);

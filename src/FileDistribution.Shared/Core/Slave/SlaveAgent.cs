@@ -652,6 +652,7 @@ public sealed class SlaveAgent : IAsyncDisposable
         // 主站支持 H.264 解码且本端支持编码时优先走视频流；否则回退分块 JPEG。
         var useVideo = message.RdVideoStream && RdH264Encoder.IsSupported;
         var videoFrameNo = (ushort)0;
+        var videoMissCount = 0;
 
         // 固定档位沿用预设帧率；自动档位每帧按当前探测到的档位取目标间隔。
         var fixedInterval = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / Math.Max(1, _rdQuality.Fps));
@@ -673,11 +674,8 @@ public sealed class SlaveAgent : IAsyncDisposable
 
                     if (useVideo)
                     {
-                        if (_rdVideoEncoder is null)
-                        {
-                            TryCreateVideoEncoder(preset);
-                        }
-
+                        // 档位/分辨率变化会改变采集尺寸，编码器必须随之重建。
+                        EnsureVideoEncoder(preset);
                         if (_rdVideoEncoder is null)
                         {
                             useVideo = false; // 编码器不可用时无缝回退分块 JPEG。
@@ -689,8 +687,16 @@ public sealed class SlaveAgent : IAsyncDisposable
                         ? _rdCapture.CaptureVideo(preset, _rdVideoEncoder!)
                         : _rdCapture.Capture(preset);
                     captureSw.Stop();
+                    if (frame is null && useVideo && ++videoMissCount >= 30)
+                    {
+                        // 视频流连续约 2 秒没有产出（编码异常等），回退分块 JPEG 保证画面可用。
+                        useVideo = false;
+                        _log.Warn("H.264 视频流连续无输出，远程桌面回退分块 JPEG。");
+                        continue;
+                    }
                     if (frame is not null)
                     {
+                        videoMissCount = 0;
                         // 只有真正编码并发出去的帧才计入自动档位的负载评估。
                         quality.Observe(captureSw.Elapsed.TotalMilliseconds);
                         _rdQuality = preset;
@@ -744,20 +750,28 @@ public sealed class SlaveAgent : IAsyncDisposable
         _log.Info($"远程桌面推流已启动（会话 {_rdSessionId}，画质 {qualityText}，{codecText} → {masterAddress}:{_masterRdPort}）。");
     }
 
-    private void TryCreateVideoEncoder(RdQualityPreset preset)
+    private void EnsureVideoEncoder(RdQualityPreset preset)
     {
         try
         {
             var bounds = RdScreenCapture.GetVirtualScreenBounds();
+            // 与 RdScreenCapture.CaptureSource 相同的向下取偶规则，保证编码器尺寸与采集位图一致。
             var width = Math.Max(2, (int)Math.Round(bounds.Width * preset.Scale));
             var height = Math.Max(2, (int)Math.Round(bounds.Height * preset.Scale));
-            // H.264 4:2:0 要求宽高为偶数。
-            width += width & 1;
-            height += height & 1;
+            width -= width & 1;
+            height -= height & 1;
+            if (_rdVideoEncoder is not null && _rdVideoEncoder.Width == width && _rdVideoEncoder.Height == height)
+            {
+                return;
+            }
+
+            _rdVideoEncoder?.Dispose();
+            _rdVideoEncoder = null;
             _rdVideoEncoder = new RdH264Encoder(width, height, Math.Max(1, preset.Fps), preset.GetBitrateBps());
         }
         catch (Exception ex) when (ex is PlatformNotSupportedException or System.Runtime.InteropServices.COMException or ArgumentException)
         {
+            _rdVideoEncoder?.Dispose();
             _rdVideoEncoder = null;
             _log.Warn($"创建 H.264 视频编码器失败：{ex.Message}");
         }
