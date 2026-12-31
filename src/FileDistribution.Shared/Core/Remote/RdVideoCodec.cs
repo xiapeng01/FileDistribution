@@ -720,8 +720,9 @@ public sealed class RdH264Decoder : IDisposable
 
             return null;
         }
-        catch (COMException)
+        catch (Exception)
         {
+            // 解码失败按无画面处理，等待下一个关键帧恢复。
             return null;
         }
     }

@@ -126,8 +126,10 @@ public sealed class RdUdpReceiver : IAsyncDisposable
                 }
 
                 // 来源地址必须与 TCP 会话的对端一致，防止局域网内其它主机把帧注进画面。
+                // TCP 会话地址可能是 IPv4 映射的 IPv6 形式（::ffff:a.b.c.d），UDP 包则是纯 IPv4，
+                // 比较前先归一化，否则所有画面帧都会被误拒。
                 if (auth.ExpectedAddress is not null &&
-                    !auth.ExpectedAddress.Equals(received.RemoteEndPoint.Address))
+                    !NormalizeAddress(auth.ExpectedAddress).Equals(NormalizeAddress(received.RemoteEndPoint.Address)))
                 {
                     WarnAuthOnce($"拒绝来源不匹配的远程桌面帧：期望 {auth.ExpectedAddress}，实际 {received.RemoteEndPoint.Address}");
                     continue;
@@ -345,6 +347,10 @@ public sealed class RdUdpReceiver : IAsyncDisposable
             _pendingLock.Release();
         }
     }
+
+    /// <summary>把 IPv4 映射的 IPv6 地址（::ffff:a.b.c.d）归一化为纯 IPv4。</summary>
+    private static IPAddress NormalizeAddress(IPAddress address)
+        => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 
     private void WarnAuthOnce(string message)
     {

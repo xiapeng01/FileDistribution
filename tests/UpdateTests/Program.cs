@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Runtime.InteropServices;
 using FileDistribution.Core.Master;
 using FileDistribution.Core.Protocol;
 using FileDistribution.Core.Remote;
@@ -76,6 +77,8 @@ static class Program
             await Run("rd_video_nack_auth", RdVideoNackAuth);
             await Run("rd_video_udp_stream_end_to_end", RdVideoUdpStreamEndToEnd);
             await Run("rd_video_nack_retransmit", RdVideoNackRetransmit);
+            await Run("rd_capture_video_smoke", RdCaptureVideoSmoke);
+            await Run("rd_remote_desktop_live", RdRemoteDesktopLive);
             await Run("update_config_not_overwritten", UpdateConfigNotOverwritten);
             await Run("update_zip_upgrade_chain", UpdateZipUpgradeChain);
             await Run("update_helper_upgrade_chain", UpdateHelperUpgradeChain);
@@ -1070,6 +1073,123 @@ static class Program
             proxyCts.Cancel();
             try { await proxyTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
             receiver.UnregisterSession(21);
+        }
+    }
+
+    static async Task RdCaptureVideoSmoke()
+    {
+        var diag = FileDistribution.Core.Remote.RdMf.DiagnoseH264();
+        Console.WriteLine("      [诊断] " + diag);
+        if (!diag.StartsWith("OK", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        using var capture = new FileDistribution.Core.Remote.RdScreenCapture();
+        var bounds = FileDistribution.Core.Remote.RdScreenCapture.GetVirtualScreenBounds();
+        Console.WriteLine($"      [诊断] 虚拟桌面 {bounds.Width}x{bounds.Height}");
+        var preset = FileDistribution.Core.Remote.RdQualityPreset.Presets[1]; // 低
+        var width = Math.Max(2, (int)Math.Round(bounds.Width * preset.Scale));
+        var height = Math.Max(2, (int)Math.Round(bounds.Height * preset.Scale));
+        width -= width & 1;
+        height -= height & 1;
+        Console.WriteLine($"      [诊断] 编码器 {width}x{height} @ {preset.Fps}fps {preset.GetBitrateBps()}bps");
+
+        using var encoder = new FileDistribution.Core.Remote.RdH264Encoder(width, height,
+            preset.Fps, preset.GetBitrateBps());
+        var sent = 0;
+        var bytes = 0L;
+        GetCursorPos(out var origin);
+        for (var i = 0; i < 30; i++)
+        {
+            // 每帧轻微移动鼠标，触发光标变化确保编码有输出（静止桌面会跳过编码）。
+            SetCursorPos(origin.X + (i % 2), origin.Y + (i % 3));
+            var frame = capture.CaptureVideo(preset, encoder);
+            if (frame is null)
+            {
+                Console.WriteLine($"      [诊断] 第 {i} 帧无输出");
+                continue;
+            }
+
+            Assert(frame.Width == width && frame.Height == height,
+                $"采集尺寸 {frame.Width}x{frame.Height} 与编码器 {width}x{height} 不一致");
+            var shards = FileDistribution.Core.Remote.RdVideoFec.Split(frame.Payload, out _);
+            sent++;
+            bytes += frame.Payload.Length;
+            await Task.Delay(1000 / preset.Fps);
+        }
+
+        Console.WriteLine($"      [诊断] 采集编码 {sent} 帧，共 {bytes / 1024.0:F0} KB");
+        SetCursorPos(origin.X, origin.Y);
+        // 真实桌面可能完全静止（光标与像素均无变化），设计上会跳过编码只出关键帧；
+        // 连续多帧编码能力由 rd_video_h264_roundtrip / rd_remote_desktop_live 覆盖。
+        Assert(sent >= 1, $"真实桌面视频编码帧数不足：{sent}");
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool GetCursorPos(out System.Drawing.Point point);
+
+    [DllImport("user32.dll")]
+    static extern bool SetCursorPos(int x, int y);
+
+    static async Task RdRemoteDesktopLive()
+    {
+        // 端到端：真实采集 + H.264 编码 + UDP 视频流 + 主站解码链路，
+        // 用于复现 GUI 从站开启远程桌面即退出的原生崩溃。
+        var log = new LogService();
+        log.EntryAdded += entry => Console.WriteLine($"      [日志] {entry.TimeText} {entry.LevelText} {entry.Message}");
+        var basePort = 59500 + Random.Shared.Next(400);
+        var slavePort = basePort + 1;
+        var discoveryPort = basePort + 2;
+
+        var master = new MasterServer(log) { EnableDiscovery = false, AccessKey = "rd-key" };
+        var listener = new SlaveListener(log);
+        SlaveAgent? agent = null;
+        var sessionAdded = new TaskCompletionSource<SlaveConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frameCount = 0;
+
+        master.SessionAdded += c => sessionAdded.TrySetResult(c);
+        master.RemoteDesktopFrameReceived += (sessionId, slave, w, h, payload) =>
+        {
+            frameCount++;
+            if (frameCount == 2) frames.TrySetResult();
+        };
+        listener.ClientAccepted += async tcp =>
+        {
+            agent = new SlaveAgent(log)
+            {
+                AccessKey = "rd-key",
+                TargetDirectory = Path.GetTempPath()
+            };
+            await agent.AcceptAsync(tcp, "远程桌面测试从站", Path.GetTempPath());
+        };
+
+        try
+        {
+            await master.StartAsync(basePort, discoveryPort, AppSettings.RemoteDesktopPortAuto);
+            listener.Start(slavePort);
+            await master.ConnectToSlaveAsync("127.0.0.1", slavePort);
+            var session = await sessionAdded.Task.WaitAsync(TimeSpan.FromSeconds(8));
+
+            var opened = await master.OpenRemoteDesktopAsync(session, 1);
+            Assert(opened is not null && opened.Value > 0, "远程桌面会话应成功开启");
+
+            await frames.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Console.WriteLine($"      [诊断] 主站共收到 {frameCount} 帧画面");
+
+            await master.CloseRemoteDesktopAsync(session);
+        }
+        catch (TimeoutException)
+        {
+            Console.WriteLine($"      [诊断] 等待画面超时，主站共收到 {frameCount} 帧");
+            throw;
+        }
+        finally
+        {
+            agent?.Disconnect();
+            await listener.StopAsync();
+            await master.StopAsync();
         }
     }
 

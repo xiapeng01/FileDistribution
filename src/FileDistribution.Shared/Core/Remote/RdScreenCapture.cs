@@ -258,8 +258,9 @@ public sealed class RdScreenCapture : IDisposable
                 return new RdCapturedFrame(payload, source.Width, source.Height,
                     RdScreenFrameCodec.FormatH264, 0);
             }
-            catch (Exception ex) when (ex is ExternalException or ArgumentException or OutOfMemoryException)
+            catch (Exception)
             {
+                // 任何采集/编码异常都按本帧无输出处理，调用方会自动回退分块 JPEG。
                 return null;
             }
         }

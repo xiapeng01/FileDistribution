@@ -769,8 +769,9 @@ public sealed class SlaveAgent : IAsyncDisposable
             _rdVideoEncoder = null;
             _rdVideoEncoder = new RdH264Encoder(width, height, Math.Max(1, preset.Fps), preset.GetBitrateBps());
         }
-        catch (Exception ex) when (ex is PlatformNotSupportedException or System.Runtime.InteropServices.COMException or ArgumentException)
+        catch (Exception ex)
         {
+            // 任何创建失败（含未预期异常）都回退分块 JPEG，保证画面可用。
             _rdVideoEncoder?.Dispose();
             _rdVideoEncoder = null;
             _log.Warn($"创建 H.264 视频编码器失败：{ex.Message}");

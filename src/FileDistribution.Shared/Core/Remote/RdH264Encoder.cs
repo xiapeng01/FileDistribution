@@ -18,6 +18,7 @@ public sealed class RdH264Encoder : IDisposable
     private readonly long _duration;
     private readonly uint _maxOutputSize;
     private readonly byte[]? _sequenceHeader;
+    private readonly RdMf.IMFSample? _outputSample;
     private long _timestamp;
     private bool _disposed;
 
@@ -37,8 +38,6 @@ public sealed class RdH264Encoder : IDisposable
         _height = height;
         _fps = fps;
         _duration = 10_000_000L / Math.Max(1, fps);
-        _maxOutputSize = (uint)Math.Max(400_000, (int)(bitrateBps / (uint)Math.Max(1, fps) / 8 * 4));
-
         _mft = RdMf.FindMft(RdMf.MftCategoryVideoEncoder, RdMf.MfVideoFormatNv12, RdMf.MfVideoFormatH264)
                ?? throw new PlatformNotSupportedException("未找到系统 H.264 编码器 MFT。");
 
@@ -57,6 +56,17 @@ public sealed class RdH264Encoder : IDisposable
             input.SetUINT32(ref stride, (uint)width);
             Check(_mft.SetInputType(0, input, 0), "SetInputType");
             Marshal.ReleaseComObject(input);
+
+            // 输出缓冲按 MFT 建议值与画面尺寸取大：桌面内容复杂的首个 IDR 可能远超
+            // 码率折算的平均帧大小，缓冲不足会得到 MF_E_BUFFERTOOSMALL 且持续无输出。
+            uint maxOutput = (uint)((long)width * (long)height);
+            if (_mft.GetOutputStreamInfo(0, out var outInfo) >= 0 && outInfo.cbSize > maxOutput)
+            {
+                maxOutput = (uint)Math.Min(outInfo.cbSize, int.MaxValue - 1);
+            }
+
+            _maxOutputSize = maxOutput;
+            _outputSample = RdMf.CreateOutputSample(_maxOutputSize, 0, 0);
 
             _sequenceHeader = ReadSequenceHeader();
             Check(_mft.ProcessMessage(RdMf.MftMessageNotifyBeginStreaming, UIntPtr.Zero), "BeginStreaming");
@@ -187,8 +197,9 @@ public sealed class RdH264Encoder : IDisposable
 
             return true;
         }
-        catch (COMException)
+        catch (Exception)
         {
+            // 编码失败按无输出处理，由调用方回退分块 JPEG。
             return false;
         }
     }
@@ -218,8 +229,7 @@ public sealed class RdH264Encoder : IDisposable
         }
 
         _timestamp += _duration;
-        var output = RdMf.CreateOutputSample(_maxOutputSize, _timestamp, _duration);
-        var buf = new RdMf.MftOutputDataBuffer { dwStreamID = 0, pSample = output };
+        var buf = new RdMf.MftOutputDataBuffer { dwStreamID = 0, pSample = _outputSample };
         hr = _mft.ProcessOutput(0, 1, ref buf, out _);
         try
         {
@@ -233,12 +243,20 @@ public sealed class RdH264Encoder : IDisposable
         }
         finally
         {
-            if (buf.pSample is not null && !ReferenceEquals(buf.pSample, output))
+            // 复用同一个输出样本：读完后清零长度，避免每帧分配最大可达数 MB 的缓冲。
+            if (buf.pSample is not null)
             {
-                Marshal.ReleaseComObject(buf.pSample);
+                try
+                {
+                    buf.pSample.ConvertToContiguousBuffer(out var buffer);
+                    buffer.SetCurrentLength(0);
+                    Marshal.ReleaseComObject(buffer);
+                }
+                catch (COMException)
+                {
+                    // 忽略。
+                }
             }
-
-            Marshal.ReleaseComObject(output);
         }
     }
 
@@ -338,6 +356,11 @@ public sealed class RdH264Encoder : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_outputSample is not null)
+        {
+            Marshal.ReleaseComObject(_outputSample);
+        }
+
         Marshal.ReleaseComObject(_mft);
     }
 }
